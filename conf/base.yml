@@ -1,13 +1,25 @@
+# Configuración del pipeline. Lo que cambia entre corridas (catálogo, fechas, lote)
+# viene de los parámetros del Job / widgets: ver src/vuelos/config.py.
+
+# F2: clima (API Open-Meteo)
 weather_api_url: "https://archive-api.open-meteo.com/v1/archive"
-weather_top_airports: 50
-weather_chunk_size: 10
+weather_top_airports: 50      # se pide clima solo para los 50 orígenes con más vuelos
+weather_chunk_size: 10        # aeropuertos por llamada
 weather_hourly_vars: "temperature_2m,precipitation,snowfall,wind_speed_10m,wind_gusts_10m,cloud_cover"
+weather_max_weight: 5000      # frena si la consulta pesa más que esto (límite gratuito: 10.000 por día)
+
+# F3: feriados (API Nager.Date)
+holidays_api_url: "https://date.nager.at/api/v3/PublicHolidays/{year}/{country}"
+holidays_country: "US"
+
+# Reintentos ante HTTP 429 o errores 5xx de las APIs
+api_max_retries: 5
 
 # Gold B (machine learning)
 ml_history_days: 30              # días previos usados para las tasas históricas de demora
 ml_train_end: "2015-08-31"       # train: enero a agosto
 ml_validation_end: "2015-10-31"  # validation: septiembre y octubre; test: noviembre y diciembre
 
-# Feriados (API Nager.Date)
-holidays_api_url: "https://date.nager.at/api/v3/PublicHolidays/{year}/{country}"
-holidays_country: "US"
+# Unity Catalog: grupo o usuario de la cátedra que recibe permiso de lectura sobre gold.
+# Vacío = no se otorga ningún permiso.
+reader_principal: ""
