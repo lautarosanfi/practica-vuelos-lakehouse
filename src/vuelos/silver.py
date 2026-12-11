@@ -15,6 +15,7 @@ Decisiones importantes:
 
 from pyspark.sql import functions as F
 
+from vuelos.config import fail_if_requested
 from vuelos.quality import run_checks
 
 # Schema del JSON que devuelve Open-Meteo (solo los campos que usamos)
@@ -129,12 +130,23 @@ def transform_flights(bronze_flights):
         hhmm_to_minutes("SCHEDULED_ARRIVAL").alias("scheduled_arrival_min"),
         to_int("SCHEDULED_TIME").alias("scheduled_time_min"),
         to_int("DISTANCE").alias("distance_miles"),
-        # Operación real y estado final (NO se conocen antes del vuelo)
+        # Operación real (NO se conoce antes del vuelo)
         to_int("DEPARTURE_DELAY").alias("departure_delay_min"),
         to_int("ARRIVAL_DELAY").alias("arrival_delay_min"),
+        to_int("TAXI_OUT").alias("taxi_out_min"),
+        to_int("TAXI_IN").alias("taxi_in_min"),
+        to_int("AIR_TIME").alias("air_time_min"),
+        to_int("ELAPSED_TIME").alias("elapsed_time_min"),
+        # Estado final (NO se conoce antes del vuelo)
         (F.trim("CANCELLED") == "1").alias("is_cancelled"),
         (F.trim("DIVERTED") == "1").alias("is_diverted"),
         F.trim("CANCELLATION_REASON").alias("cancellation_reason"),
+        # Causas del retraso en minutos (NO se conocen antes del vuelo; solo vienen si llegó 15+ min tarde)
+        to_int("AIR_SYSTEM_DELAY").alias("air_system_delay_min"),
+        to_int("SECURITY_DELAY").alias("security_delay_min"),
+        to_int("AIRLINE_DELAY").alias("airline_delay_min"),
+        to_int("LATE_AIRCRAFT_DELAY").alias("late_aircraft_delay_min"),
+        to_int("WEATHER_DELAY").alias("weather_delay_min"),
         # Trazabilidad: de qué lote de Bronze viene cada fila
         F.col("_batch_id"),
     )
@@ -178,13 +190,18 @@ def run_flights(spark, params):
     # Los horarios son "hora de pared" local; usamos UTC para que Spark no los corra por cambios de horario
     spark.conf.set("spark.sql.session.timeZone", "UTC")
 
-    flights = transform_flights(spark.table(f"{catalog}.bronze.flights_raw"))
+    # Primero se acota Bronze a los meses del rango (lee mucho menos que el año entero)
+    bronze_flights = spark.table(f"{catalog}.bronze.flights_raw").filter(
+        F.col("_year_month").between(start_date[:7], end_date[:7])
+    )
+    flights = transform_flights(bronze_flights)
     flights_in_range = flights.filter(F.col("flight_date").between(start_date, end_date))
 
     (
         flights_in_range.write.format("delta")
         .mode("overwrite")
         .option("replaceWhere", f"flight_date BETWEEN '{start_date}' AND '{end_date}'")
+        .option("mergeSchema", "true")  # permite sumar columnas nuevas sin borrar la tabla
         .saveAsTable(f"{catalog}.silver.flights")
     )
 
@@ -253,6 +270,7 @@ def run_weather(spark, params):
         weather_in_range.write.format("delta")
         .mode("overwrite")
         .option("replaceWhere", f"observed_date BETWEEN '{start_date}' AND '{end_date}'")
+        .option("mergeSchema", "true")
         .saveAsTable(f"{catalog}.silver.weather_hourly")
     )
 
@@ -330,6 +348,22 @@ def build_quality_checks(catalog, start_date, end_date):
                          FROM {weather}""",
         },
         {
+            "name": "vuelos_cancelados_sin_retraso_de_llegada",
+            "severity": "warning",
+            "query": f"""SELECT COUNT(*) AS total,
+                                SUM(IF(is_cancelled AND arrival_delay_min IS NOT NULL, 1, 0)) AS failed
+                         FROM {flights}""",
+        },
+        {
+            # Cada aeropuerto con clima debería tener 24 horas por día (puede faltar alguna
+            # por el cambio de horario, por eso es warning y no critical)
+            "name": "clima_24_horas_por_dia",
+            "severity": "warning",
+            "query": f"""SELECT COUNT(*) AS total, SUM(IF(hours < 24, 1, 0)) AS failed
+                         FROM (SELECT airport_code, observed_date, COUNT(*) AS hours
+                               FROM {weather} GROUP BY airport_code, observed_date)""",
+        },
+        {
             "name": "vuelos_origen_iata_valido",
             "severity": "warning",
             "query": f"SELECT COUNT(*) AS total, SUM(IF(origin_is_iata, 0, 1)) AS failed FROM {flights}",
@@ -345,6 +379,8 @@ def build_quality_checks(catalog, start_date, end_date):
 
 def run_quality_gate(spark, params):
     """Corre los controles de Silver, guarda el resultado en silver.dq_results y frena si falla un crítico."""
+    fail_if_requested(params, "Quality Gate Silver")
+
     catalog = params["catalog"]
     checks = build_quality_checks(catalog, params["start_date"], params["end_date"])
     run_checks(spark, checks, f"{catalog}.silver.dq_results", params["batch_id"], "Silver")
