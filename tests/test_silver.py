@@ -249,8 +249,21 @@ def test_silver_quality_checks_run_and_pass_on_clean_data(spark, silver_tables):
     checks = as_local_queries(silver.build_quality_checks(LOCAL_CATALOG, "2015-01-01", "2015-03-08"))
 
     evaluated = quality.evaluate_checks(spark, checks, "test")
-    results = {name: (failed, severity) for (_, name, severity, _, failed, _) in evaluated}
+    results = {result.check_name: (result.failed_rows, result.severity) for result in evaluated}
 
     assert quality.failed_critical_checks(evaluated) == []
     assert results["clima_horas_completas_por_dia"][0] == 0  # el día de 23 horas es correcto
     assert results["vuelos_origen_iata_valido"] == (1, "warning")  # el código numérico sin traducir
+    assert results["clima_todos_los_aeropuertos"] == (49, "warning")  # solo ATL de los 50 esperados
+    assert {result.table_name for result in evaluated} == {"flights", "weather_hourly", "airport_code_map", "airports"}
+
+
+def test_silver_quality_gate_stops_without_weather_or_with_bad_distances(spark, silver_tables, make_bronze_flights):
+    # El clima quedó vacío (ej. falló la API) y un vuelo trae distancia 0
+    save_local_table(spark.table("silver__weather_hourly").limit(0), "silver.weather_hourly")
+    save_local_table(silver.transform_flights(make_bronze_flights([bronze_flight(DISTANCE="0")])), "silver.flights")
+    checks = as_local_queries(silver.build_quality_checks(LOCAL_CATALOG, "2015-01-01", "2015-03-08"))
+
+    failed = quality.failed_critical_checks(quality.evaluate_checks(spark, checks, "test"))
+
+    assert set(failed) == {"clima_no_vacio", "vuelos_distancia_positiva"}

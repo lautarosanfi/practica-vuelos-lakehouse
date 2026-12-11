@@ -257,12 +257,33 @@ def test_gold_quality_gate_detects_orphans_and_lost_flights(spark, gold_tables):
     assert set(failed) == {"fact_flights_igual_a_silver", "huerfanos_weather_key"}
 
 
+def test_gold_quality_gate_detects_wrong_flags_lost_state_and_empty_dimensions(spark, gold_tables):
+    # Un indicador de demora mal calculado, una cancelación perdida y la dimensión aerolínea vacía
+    fact = spark.table(local_view_name("gold.fact_flights"))
+    broken = (
+        fact.withColumn("is_arrival_delayed_15",
+                        F.when(F.col("flight_number") == 1, F.lit(0)).otherwise(F.col("is_arrival_delayed_15")))
+        .withColumn("is_cancelled", F.when(F.col("flight_number") == 3, F.lit(False)).otherwise(F.col("is_cancelled")))
+    )
+    save_local_table(broken.localCheckpoint(), "gold.fact_flights")
+    save_local_table(spark.table(local_view_name("gold.dim_airline")).limit(0), "gold.dim_airline")
+
+    failed = quality.failed_critical_checks(quality.evaluate_checks(spark, gold_checks(*gold_tables), "test"))
+
+    assert set(failed) == {
+        "fact_flights_indicadores_de_demora",  # el vuelo 1 llegó 30 min tarde pero dice 0; el 3 ya no es cancelado
+        "fact_flights_estado_igual_a_silver",
+        "dim_airline_no_vacia",
+        "huerfanos_airline_code",
+    }
+
+
 def test_run_checks_stops_on_a_failed_critical_check(spark, monkeypatch):
     monkeypatch.setattr(quality, "save_results", lambda *args: None)  # sin Delta en local
     checks = [
-        {"name": "ok", "severity": "critical", "query": "SELECT 10 AS total, 0 AS failed"},
-        {"name": "solo_aviso", "severity": "warning", "query": "SELECT 10 AS total, 3 AS failed"},
-        {"name": "roto", "severity": "critical", "query": "SELECT 10 AS total, 1 AS failed"},
+        {"name": "ok", "table": "t", "severity": "critical", "query": "SELECT 10 AS total, 0 AS failed"},
+        {"name": "solo_aviso", "table": "t", "severity": "warning", "query": "SELECT 10 AS total, 3 AS failed"},
+        {"name": "roto", "table": "t", "severity": "critical", "query": "SELECT 10 AS total, 1 AS failed"},
     ]
 
     with pytest.raises(RuntimeError, match="roto"):

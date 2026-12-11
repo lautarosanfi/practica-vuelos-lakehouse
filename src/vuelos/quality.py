@@ -2,6 +2,7 @@
 
 Cada control es un diccionario con:
     name:     nombre del control
+    table:    tabla que controla (queda en dq_results para filtrar por tabla)
     severity: 'critical' (si falla, frena el pipeline) o 'warning' (solo se registra)
     query:    consulta SQL que devuelve dos columnas: 'total' y 'failed' (filas que fallan)
 
@@ -9,27 +10,36 @@ El trabajo está separado en tres pasos para poder probar cada uno sin Databrick
 evaluar (correr las consultas), guardar el resultado y decidir si se frena.
 """
 
+from collections import namedtuple
+
 from pyspark.sql import functions as F
 
 RESULTS_SCHEMA = (
-    "batch_id STRING, check_name STRING, severity STRING, total_rows LONG, failed_rows LONG, passed BOOLEAN"
+    "batch_id STRING, check_name STRING, table_name STRING, severity STRING, "
+    "total_rows LONG, failed_rows LONG, passed BOOLEAN"
+)
+
+# Una fila de resultado, con los mismos campos (y en el mismo orden) que RESULTS_SCHEMA
+CheckResult = namedtuple(
+    "CheckResult", ["batch_id", "check_name", "table_name", "severity", "total_rows", "failed_rows", "passed"]
 )
 
 
 def evaluate_checks(spark, checks, batch_id):
-    """Corre cada consulta y devuelve una tupla por control con el formato de RESULTS_SCHEMA."""
+    """Corre cada consulta y devuelve un CheckResult por control."""
     results = []
     for check in checks:
         row = spark.sql(check["query"]).first()
         total_rows = int(row["total"] or 0)
         failed_rows = int(row["failed"] or 0)
-        results.append((batch_id, check["name"], check["severity"], total_rows, failed_rows, failed_rows == 0))
+        results.append(CheckResult(batch_id, check["name"], check["table"], check["severity"],
+                                   total_rows, failed_rows, failed_rows == 0))
     return results
 
 
 def failed_critical_checks(results):
     """Nombres de los controles críticos que fallaron."""
-    return [check_name for (_, check_name, severity, _, _, passed) in results if severity == "critical" and not passed]
+    return [result.check_name for result in results if result.severity == "critical" and not result.passed]
 
 
 def save_results(spark, results, results_table, batch_id):
@@ -39,6 +49,7 @@ def save_results(spark, results, results_table, batch_id):
         results_df.write.format("delta")
         .mode("overwrite")
         .option("replaceWhere", f"batch_id = '{batch_id}'")
+        .option("mergeSchema", "true")  # permite sumar columnas (ej. table_name) sin borrar el historial
         .saveAsTable(results_table)
     )
     results_df.show(n=len(results), truncate=False)
