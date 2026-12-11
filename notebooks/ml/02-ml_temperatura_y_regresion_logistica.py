@@ -543,6 +543,73 @@ display(correlations)
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC ### 1.6 Temperatura de los vuelos demorados y puntuales (tabla de ML)
+# MAGIC Lo mismo visto desde `gold.ml_flight_delay_training`, la tabla con la que se entrena el modelo, sobre una
+# MAGIC muestra aleatoria del 10 %:
+# MAGIC - **Izquierda:** distribución de la temperatura de los vuelos demorados y de los puntuales. Están
+# MAGIC   normalizadas (área = 1), así se comparan las formas aunque haya muchos más vuelos puntuales. Si las dos
+# MAGIC   curvas se superponen, la temperatura sola separa poco a unos de otros.
+# MAGIC - **Derecha:** % de vuelos demorados por tramo de 5 °C. Se descartan los tramos con menos de 100 vuelos.
+
+# COMMAND ----------
+
+ml_temp = (
+    spark.table(f"{catalog}.gold.ml_flight_delay_training")
+    .select("temperature_c", "target_arrival_delayed_15")
+    .where(F.col("temperature_c").isNotNull())
+    .sample(fraction=0.1, seed=SEED)
+    .toPandas()
+)
+demorados = ml_temp.loc[ml_temp.target_arrival_delayed_15 == 1, "temperature_c"]
+puntuales = ml_temp.loc[ml_temp.target_arrival_delayed_15 == 0, "temperature_c"]
+
+fig, (left, right) = plt.subplots(1, 2, figsize=(14, 5.4), gridspec_kw={"width_ratios": [1.1, 1]})
+
+# Histogramas superpuestos: contorno de 2 px + relleno suave, para que se vean las dos formas a la vez
+bins = np.arange(np.floor(ml_temp.temperature_c.min()), np.ceil(ml_temp.temperature_c.max()) + 1, 1.5)
+for values, color, label in [(puntuales, BLUE, f"Puntual · {fmt_int(len(puntuales))} vuelos"),
+                             (demorados, CORAL, f"Demorado 15+ min · {fmt_int(len(demorados))} vuelos")]:
+    left.hist(values, bins=bins, density=True, color=color, alpha=0.18)
+    left.hist(values, bins=bins, density=True, color=color, histtype="step", linewidth=2, label=label)
+left.set_title("Distribución de la temperatura en el origen", loc="left", fontsize=11.5, fontweight="bold")
+left.set_xlabel("Temperatura (°C)")
+left.set_ylabel("Densidad (área = 1)")
+left.grid(axis="x", visible=False)
+left.legend(loc="upper left")
+
+# % de demorados por tramo de 5 °C (una sola serie: un solo color)
+ml_temp["tramo"] = pd.cut(ml_temp.temperature_c, bins=range(-30, 50, 5), right=False)
+tasa = ml_temp.groupby("tramo", observed=True)["target_arrival_delayed_15"].agg(["mean", "count"])
+tasa = tasa[tasa["count"] >= 100]
+labels = [f"{int(interval.left)} a {int(interval.right)}" for interval in tasa.index]
+positions = np.arange(len(tasa))
+right.bar(positions, tasa["mean"] * 100, color=BLUE, width=0.6)
+sample_rate = ml_temp.target_arrival_delayed_15.mean() * 100
+right.axhline(sample_rate, color=INK_SOFT, linewidth=1.3, linestyle=(0, (6, 4)))
+right.text(positions[-1] + 0.45, sample_rate, f"promedio\n{fmt_dec(sample_rate, 1)} %", va="center", fontsize=9.5,
+           color=INK_SOFT)
+peak = int(np.argmax(tasa["mean"].to_numpy()))
+right.annotate(fmt_pct(tasa["mean"].iloc[peak]), (positions[peak], tasa["mean"].iloc[peak] * 100), xytext=(0, 5),
+               textcoords="offset points", ha="center", fontsize=10, fontweight="bold")
+right.set_xticks(positions, labels, rotation=45, ha="right")
+right.tick_params(axis="x", length=0)
+right.set_xlim(-0.6, positions[-1] + 1.6)
+right.yaxis.set_major_formatter(PERCENT)
+right.set_title("% de vuelos demorados por tramo de temperatura", loc="left", fontsize=11.5, fontweight="bold")
+right.set_xlabel("Temperatura (°C)")
+right.set_ylabel("Vuelos demorados 15+ min")
+right.grid(axis="x", visible=False)
+
+fig.suptitle("Temperatura y demora en la tabla de entrenamiento (muestra del 10 %)", x=0.01, ha="left",
+             fontsize=14, fontweight="bold")
+plt.tight_layout()
+plt.show()
+
+display(tasa.rename(columns={"mean": "tasa_demora", "count": "vuelos"}).round(3).reset_index().astype({"tramo": str}))
+
+# COMMAND ----------
+
+# MAGIC %md
 # MAGIC ## 2. Regresión logística: ¿llega con 15 minutos o más de retraso?
 # MAGIC
 # MAGIC **Partición temporal:** se entrena con enero-agosto (`train`) y se mide con noviembre-diciembre (`test`),
