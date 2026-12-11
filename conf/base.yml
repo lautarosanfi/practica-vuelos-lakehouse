@@ -7,18 +7,27 @@ weather_top_airports: 50      # se pide clima solo para los 50 orígenes con má
 weather_chunk_size: 10        # aeropuertos por llamada
 weather_hourly_vars: "temperature_2m,precipitation,snowfall,wind_speed_10m,wind_gusts_10m,cloud_cover"
 weather_max_weight: 5000      # frena si la consulta pesa más que esto (límite gratuito: 10.000 por día)
+weather_weight_per_minute: 600  # límite gratuito por minuto: la pausa entre llamadas se calcula con esto
 
 # F3: feriados (API Nager.Date)
 holidays_api_url: "https://date.nager.at/api/v3/PublicHolidays/{year}/{country}"
 holidays_country: "US"
 
-# Reintentos ante HTTP 429 o errores 5xx de las APIs
+# Intentos totales ante HTTP 429, errores 5xx o fallas de red de las APIs
 api_max_retries: 5
+
+# Silver: traducción de los códigos numéricos de aeropuerto de octubre 2015 a IATA.
+# Un código numérico se traduce solo si al menos esta proporción de sus coincidencias
+# (aerolínea + número de vuelo + distancia + hora programada) apunta al mismo código IATA.
+airport_code_map_min_share: 0.8
 
 # Gold B (machine learning)
 ml_history_days: 30              # días previos usados para las tasas históricas de demora
 ml_train_end: "2015-08-31"       # train: enero a agosto
 ml_validation_end: "2015-10-31"  # validation: septiembre y octubre; test: noviembre y diciembre
+
+# Modelo base opcional (notebooks/ml): tope de filas de train que se pasan a pandas
+ml_baseline_max_train_rows: 1000000
 
 # Unity Catalog: grupo o usuario de la cátedra que recibe permiso de lectura sobre gold.
 # Vacío = no se otorga ningún permiso.
