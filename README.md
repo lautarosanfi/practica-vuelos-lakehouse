@@ -72,8 +72,12 @@ notebooks/                   puntos de entrada delgados: una celda que explica l
                              llama a run(spark, params) del módulo con el mismo nombre
 ├── setup/                     setup de Unity Catalog (fuera del Job)
 ├── bronze/ silver/ gold/      tareas del Job
-└── ml/                        modelo base (fuera del Job: necesita runtime de ML)
-sql/gold_a/                  las consultas analíticas sobre el modelo estrella
+└── ml/                        análisis y modelos (fuera del Job)
+    ├── 01-ml_train_baseline       modelo base con MLflow (necesita runtime de ML)
+    └── 02-ml_temperatura_y_regresion_logistica.py
+                                   gráficos de temperatura vs. retrasos + regresión logística
+sql/gold_a/                  las consultas analíticas de la consigna sobre el modelo estrella
+sql/analisis/                consultas extra: demorados vs. no demorados, temperatura, aerolíneas
 tests/                       tests automáticos (pytest + Spark local, sin Databricks)
 ```
 
@@ -313,7 +317,9 @@ Decisiones y alternativas descartadas:
    Sin la CLI: crear el Job desde la UI con *Edit as YAML* pegando `resources/pipeline_job.yml` y
    reemplazando las variables `${var.*}` por sus valores.
 6. Ejecutar las consultas de `sql/gold_a/` en el editor SQL completando el parámetro `catalog`.
-7. (Opcional) Correr `notebooks/ml/01-ml_train_baseline` en un cluster con runtime de ML.
+7. (Opcional) Ejecutar las consultas de `sql/analisis/` y el notebook
+   `notebooks/ml/02-ml_temperatura_y_regresion_logistica` (Serverless alcanza).
+8. (Opcional) Correr `notebooks/ml/01-ml_train_baseline` en un cluster con runtime de ML.
 
 **Si ya existían tablas de una versión anterior** (horas como `TIMESTAMP`, `flights_raw` sin
 particionar, `dq_results` sin `table_name`), no hay que hacer nada a mano: antes de cada escritura
@@ -322,6 +328,30 @@ estructura cambió, la borra y la vuelve a crear, dejando un aviso `MIGRACIÓN` 
 tarea. Las tablas que no cambiaron (ej. `bronze.weather_raw`, así no se vuelve a llamar a la API) se
 conservan. Después de una migración hay que correr el rango completo (todo 2015) para recuperar los
 meses que tenían las tablas recreadas.
+
+## Análisis extra
+
+**Consultas (`sql/analisis/`)**, con el mismo parámetro `catalog` que las de Gold A:
+
+| Archivo | Qué responde |
+|---|---|
+| `01_vuelos_demorados_vs_no_demorados.sql` | Cuántos vuelos llegaron demorados (15 min o más), cuántos no, cuántos se cancelaron o desviaron |
+| `01b_vuelos_por_tramo_de_retraso.sql` | Los completados por tramo: a horario, leve (1-14), moderado (15-59), grande (1-3 h), severo (3 h o más) |
+| `02_temperatura_de_vuelos_demorados.sql` | Temperatura en el origen (promedio, percentiles, % bajo cero y de 30 °C o más) de demorados y no demorados, y de cada tramo |
+| `03_aerolineas_por_retraso.sql` | Aerolíneas ordenadas por cuánto se retrasan sus vuelos demorados, con tasa de demora, promedio, p90, máximo y horas totales |
+
+**Notebook `notebooks/ml/02-ml_temperatura_y_regresion_logistica`** (formato fuente de Databricks: se abre
+como notebook desde la carpeta de Git, o se copia celda por celda; cada celda está separada por
+`# COMMAND ----------`). Corre en Serverless e instala `scikit-learn` y `statsmodels` si faltan.
+
+1. *Temperatura y retrasos*: distribución de la temperatura en cada tramo de retraso, tasa de demora por
+   tramo de 5 °C, composición de tramos de retraso dentro de cada tramo de temperatura, la misma curva
+   dentro de cada estación (para separar temperatura de época del año) y correlaciones de Pearson y Spearman.
+2. *Regresión logística* (scikit-learn, pesos por clase): entrena con enero-agosto y mide en
+   noviembre-diciembre; accuracy (con la referencia de decir siempre "no demorado"), balanced accuracy,
+   precision, recall, F1, ROC-AUC, matrices de confusión y curva ROC.
+3. *Peso de las variables*: coeficientes estandarizados y odds ratios; p-valores, intervalos de confianza y
+   test de Wald por variable con `statsmodels`; e importancia por permutación (caída del ROC-AUC en test).
 
 ## Modelo base (opcional)
 
