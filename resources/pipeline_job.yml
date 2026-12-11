@@ -72,7 +72,7 @@ resources:
       environments:
         - environment_key: serverless
           spec:
-            environment_version: "4"
+            environment_version: "6"   # versión del entorno Serverless (Python, Spark y librerías base)
             dependencies:
               - pyyaml>=6.0
               - requests>=2.31

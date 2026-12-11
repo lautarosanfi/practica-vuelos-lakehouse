@@ -78,6 +78,12 @@ En un único Resource Group de Azure:
 - Access Connector for Azure Databricks con el rol *Storage Blob Data Contributor* sobre la cuenta,
   registrado en Unity Catalog como Storage Credential.
 
+En el workspace, un service principal `sp-practica-vuelos` que ejecuta el Job de producción (no
+depende de que una persona siga en el equipo). Necesita `USE CATALOG`, `USE SCHEMA`, `CREATE TABLE`,
+`MODIFY` y `SELECT` sobre `practica_vuelos` (o `ALL PRIVILEGES`), `READ VOLUME` sobre
+`practica_vuelos.bronze.raw` y permiso para usar Serverless. El repositorio es público, así que no
+hace falta una credencial de Git.
+
 El resto lo crea `notebooks/setup/00-setup_unity_catalog` (idempotente, una vez por entorno):
 una External Location sobre el contenedor, el catálogo, los esquemas y el volume `raw`.
 
@@ -192,16 +198,20 @@ lakehouse/
 
 Dos Quality Gates con dos severidades: si falla un control **critical** la tarea falla y frena el
 Job; si falla un **warning** solo queda registrado. Los resultados quedan en `silver.dq_results` y
-`gold.dq_results` por `batch_id`.
+`gold.dq_results` por `batch_id`, con la tabla controlada en `table_name`.
 
-- **Silver**: vuelos no vacíos, sin duplicados, con horario de salida y aerolínea conocida; clima sin
-  duplicados (critical). Cancelados sin retraso, horas de clima completas por día (24, o 23 el día del
-  cambio de hora), origen IATA, traducción de códigos sin conflictos, aeropuertos con coordenadas (warning).
-- **Gold**: `fact_flights` con exactamente los mismos `flight_id` que Silver y sin duplicados; claves
-  únicas y no nulas en las 4 dimensiones; cero huérfanos contra las 5 dimensiones (en Unity Catalog
-  las PK/FK no se hacen cumplir); en ML: sin duplicados, sin columnas con fuga, objetivo igual al de
-  Silver y solo vuelos completados, partición según la fecha, tasas históricas entre 0 y 1 y registro
-  de filas que cierra (critical). Vuelos sin clima (warning).
+| Capa | Critical (frena) | Warning (se registra) |
+|---|---|---|
+| Silver vuelos | no vacíos, sin duplicados, con horario de salida, aerolínea conocida, distancia positiva | cancelados sin retraso de llegada, origen IATA |
+| Silver clima | **no vacío**, sin duplicados | los 50 aeropuertos con clima, horas completas por día (24, o 23 el día del cambio de hora), temperatura entre -60 y 60 °C |
+| Silver referencias | — | traducción de códigos sin conflictos, aeropuertos con coordenadas |
+| Gold dimensiones | no vacías, clave única y no nula, un solo miembro `__UNKNOWN__` | — |
+| Gold `fact_flights` | mismos `flight_id` que Silver, mismo estado (cancelado, desviado, retraso), sin duplicados, indicadores de demora recalculados, cero huérfanos contra las 5 dimensiones | vuelos sin clima |
+| Gold ML | no vacía, sin duplicados, sin columnas con fuga, objetivo 0/1 e igual al de Silver, solo vuelos completados, partición según la fecha, tasas históricas entre 0 y 1, registro de filas que cierra | variables de clima nulas |
+
+Los huérfanos se controlan con consultas porque en Unity Catalog las PK/FK no se hacen cumplir.
+`clima_no_vacio` existe porque los demás controles de clima pasan con cero filas: sin él, una falla
+total de la API llegaría hasta Gold sin frenar nada.
 
 ## Re-ejecución segura (idempotencia)
 
@@ -234,7 +244,7 @@ Decisiones y alternativas descartadas:
   (demasiadas tareas para el beneficio).
 - **Tipo de tarea**: notebook (punto de entrada delgado sobre `src/`). Descartado: `spark_python_task`
   con un wheel, que exige construir y publicar el paquete en cada cambio.
-- **Cómputo**: Serverless en modo *Standard*: arranca solo, se cobra por uso y no hay que dimensionar
+- **Cómputo**: Serverless en modo *Standard* (entorno versión 6, con `pyyaml` y `requests`): arranca solo, se cobra por uso y no hay que dimensionar
   un cluster para ~6 millones de filas. Descartado: un Job cluster clásico (hay que elegir tamaño y
   espera varios minutos de arranque por corrida) y el modo *Performance optimized* (más caro, el Job no
   tiene apuro).
@@ -245,6 +255,9 @@ Decisiones y alternativas descartadas:
   de clima y la validación de parámetros.
 - **Tolerancia a fallos**: una sola corrida a la vez con cola, notificación por mail al usuario que
   despliega ante una falla y aviso si la corrida pasa de 1 hora.
+- **Identidad**: en producción el Job corre como el service principal `sp-practica-vuelos`, que
+  también queda como su dueño (`run_as` en el target `prod` del bundle). En desarrollo corre como
+  quien lo despliega.
 - **Costos**: etiquetas `proyecto`, `entorno`, `materia` y `centro_de_costo` en el Job; el gasto se
   consulta en `system.billing.usage` filtrando por `custom_tags`.
 - **Trigger**: programado mensual (día 1, 03:00) y **en pausa**, porque los datos de 2015 no cambian.
@@ -264,8 +277,10 @@ Decisiones y alternativas descartadas:
    `airports.csv` a `.../raw/reference/`.
 5. Desplegar el Job:
    ```bash
-   databricks bundle deploy -t dev        # o -t prod para el año completo
+   databricks bundle deploy -t dev        # enero, corre como quien despliega
    databricks bundle run -t dev pipeline_vuelos
+
+   databricks bundle deploy -t prod       # año completo, corre como sp-practica-vuelos
    ```
    Sin la CLI: crear el Job desde la UI con *Edit as YAML* pegando `resources/pipeline_job.yml` y
    reemplazando las variables `${var.*}` por sus valores.

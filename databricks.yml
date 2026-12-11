@@ -29,6 +29,11 @@ variables:
   git_branch:
     description: Rama del repositorio que ejecuta el Job
     default: main
+  service_principal:
+    description: >-
+      Application ID del service principal que ejecuta el Job en producción. En prod se busca
+      por nombre (ver targets.prod); en dev no se usa (el Job corre como quien lo despliega).
+    default: ""
 
 targets:
   # Desarrollo: solo enero, para probar barato. En modo development el nombre del Job
@@ -41,8 +46,17 @@ targets:
       end_date: "2015-01-31"
 
   # Producción: el año completo, en el catálogo que se entrega.
+  # El Job corre como un service principal (también queda como su dueño): no depende de que
+  # una persona siga en el equipo ni de sus permisos personales. El service principal
+  # 'sp-practica-vuelos' se crea una vez en el workspace y recibe permisos sobre el catálogo
+  # (ver README, sección Infraestructura). El repositorio es público: no necesita credencial de Git.
   prod:
     mode: production
     variables:
       catalog: practica_vuelos
       end_date: "2015-12-31"
+      service_principal:
+        lookup:
+          service_principal: sp-practica-vuelos
+    run_as:
+      service_principal_name: ${var.service_principal}
