@@ -1,0 +1,7 @@
+# Dependencias del pipeline (en Databricks Serverless ya vienen instaladas)
+pyyaml>=6.0
+requests>=2.31
+
+# Solo para correr los tests en una máquina local
+pytest>=8.0
+pyspark>=3.5
