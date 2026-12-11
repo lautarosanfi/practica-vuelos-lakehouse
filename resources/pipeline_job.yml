@@ -1,0 +1,237 @@
+# Job de Lakeflow que corre el pipeline de punta a punta: fuentes -> Bronze -> Silver -> Gold.
+#
+# Decisiones (detalle y alternativas descartadas en el README, sección Orquestación):
+# - Cómputo Serverless: arranca solo, se cobra por uso y no hay que dimensionar un cluster
+#   para ~6 millones de filas. performance_target STANDARD: más barato que el modo rápido;
+#   tarda más en arrancar, pero el Job no tiene apuro.
+# - Reintentos: las tareas que llaman APIs reintentan 2 veces con 2 minutos de espera
+#   (ventana para que pase un HTTP 429); las de transformación 1 vez (fallas transitorias
+#   del cómputo). Los Quality Gates NO reintentan: un dato malo no se arregla reintentando.
+# - Timeouts por tarea según su duración esperada, más un tope de 2 horas para el Job.
+# - Una sola corrida a la vez: dos corridas sobre el mismo rango se pisarían.
+
+resources:
+  jobs:
+    pipeline_vuelos:
+      name: pipeline-vuelos-${bundle.target}
+      description: >-
+        Pipeline Medallion de vuelos domésticos de EE.UU. 2015: Kaggle + Open-Meteo + Nager.Date
+        -> Bronze -> Silver -> Gold (modelo estrella y tabla de ML).
+
+      git_source:
+        git_url: https://github.com/lautarosanfi/practica-vuelos-lakehouse.git
+        git_provider: gitHub
+        git_branch: ${var.git_branch}
+
+      # Parámetros del Job: llegan a todos los notebooks como widgets
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+        - name: start_date
+          default: ${var.start_date}
+        - name: end_date
+          default: ${var.end_date}
+        - name: raw_path
+          default: ${var.raw_path}
+        - name: batch_id
+          default: "{{job.run_id}}"  # un repair run conserva el mismo run_id
+        - name: force_fail
+          default: "false"           # 'true' hace fallar el Quality Gate de Silver (demo de repair run)
+
+      max_concurrent_runs: 1
+      queue:
+        enabled: true                # si se dispara durante otra corrida, espera en vez de fallar
+      timeout_seconds: 7200
+      health:
+        rules:
+          - metric: RUN_DURATION_SECONDS
+            op: GREATER_THAN
+            value: 3600              # aviso si la corrida tarda más del doble de lo normal
+
+      # Notificaciones al usuario que despliega (no se escriben mails en el repositorio)
+      email_notifications:
+        on_failure:
+          - ${workspace.current_user.userName}
+        on_duration_warning_threshold_exceeded:
+          - ${workspace.current_user.userName}
+
+      # Disparo mensual (día 1, 03:00), en pausa: los datos de 2015 no cambian. En producción
+      # se usaría un file arrival trigger sobre el volume raw (ver README).
+      schedule:
+        quartz_cron_expression: "0 0 3 1 * ?"
+        timezone_id: America/Argentina/Buenos_Aires
+        pause_status: PAUSED
+
+      # Etiquetas para atribuir el gasto (se ven en system.billing.usage)
+      tags:
+        proyecto: practica-vuelos-lakehouse
+        entorno: ${bundle.target}
+        materia: procesamiento-big-data
+        centro_de_costo: tp-integrador
+
+      environments:
+        - environment_key: serverless
+          spec:
+            environment_version: "4"
+            dependencies:
+              - pyyaml>=6.0
+              - requests>=2.31
+      performance_target: STANDARD
+
+      tasks:
+        # ---------------- Bronze: ingestas independientes en paralelo ----------------
+        - task_key: bronze_reference
+          notebook_task:
+            notebook_path: notebooks/bronze/01a-bronze_reference
+            source: GIT
+          environment_key: serverless
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          timeout_seconds: 1800
+
+        - task_key: bronze_flights
+          notebook_task:
+            notebook_path: notebooks/bronze/01b-bronze_flights
+            source: GIT
+          environment_key: serverless
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          timeout_seconds: 2700
+
+        - task_key: bronze_holidays
+          notebook_task:
+            notebook_path: notebooks/bronze/01c-bronze_holidays
+            source: GIT
+          environment_key: serverless
+          max_retries: 2
+          min_retry_interval_millis: 120000
+          timeout_seconds: 900
+
+        # Necesita los vuelos (para elegir los 50 aeropuertos) y sus coordenadas
+        - task_key: bronze_weather
+          depends_on:
+            - task_key: bronze_reference
+            - task_key: bronze_flights
+          notebook_task:
+            notebook_path: notebooks/bronze/02-bronze_weather
+            source: GIT
+          environment_key: serverless
+          max_retries: 2
+          min_retry_interval_millis: 120000
+          timeout_seconds: 3600
+
+        # ---------------- Silver: cada tabla depende de su Bronze ----------------
+        - task_key: silver_reference
+          depends_on:
+            - task_key: bronze_reference
+          notebook_task:
+            notebook_path: notebooks/silver/01a-silver_reference
+            source: GIT
+          environment_key: serverless
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          timeout_seconds: 1800
+
+        - task_key: silver_flights
+          depends_on:
+            - task_key: bronze_flights
+          notebook_task:
+            notebook_path: notebooks/silver/01b-silver_flights
+            source: GIT
+          environment_key: serverless
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          timeout_seconds: 1800
+
+        - task_key: silver_weather
+          depends_on:
+            - task_key: bronze_weather
+          notebook_task:
+            notebook_path: notebooks/silver/01c-silver_weather
+            source: GIT
+          environment_key: serverless
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          timeout_seconds: 1800
+
+        - task_key: silver_holidays
+          depends_on:
+            - task_key: bronze_holidays
+          notebook_task:
+            notebook_path: notebooks/silver/01d-silver_holidays
+            source: GIT
+          environment_key: serverless
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          timeout_seconds: 900
+
+        # Control que detiene la ejecución: si falla un crítico, Gold no corre
+        - task_key: silver_quality_gate
+          depends_on:
+            - task_key: silver_reference
+            - task_key: silver_flights
+            - task_key: silver_weather
+            - task_key: silver_holidays
+          notebook_task:
+            notebook_path: notebooks/silver/02-silver_quality_gate
+            source: GIT
+          environment_key: serverless
+          max_retries: 0
+          timeout_seconds: 900
+
+        # ---------------- Gold: modelo estrella y tabla de ML en paralelo ----------------
+        - task_key: gold_dimensions
+          depends_on:
+            - task_key: silver_quality_gate
+          notebook_task:
+            notebook_path: notebooks/gold/01a-gold_dimensions
+            source: GIT
+          environment_key: serverless
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          timeout_seconds: 1800
+
+        - task_key: gold_ml_training
+          depends_on:
+            - task_key: silver_quality_gate
+          notebook_task:
+            notebook_path: notebooks/gold/01b-gold_ml_training
+            source: GIT
+          environment_key: serverless
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          timeout_seconds: 2700
+
+        - task_key: gold_fact_flights
+          depends_on:
+            - task_key: gold_dimensions
+          notebook_task:
+            notebook_path: notebooks/gold/02-gold_fact_flights
+            source: GIT
+          environment_key: serverless
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          timeout_seconds: 1800
+
+        - task_key: gold_quality_gate
+          depends_on:
+            - task_key: gold_fact_flights
+            - task_key: gold_ml_training
+          notebook_task:
+            notebook_path: notebooks/gold/03-gold_quality_gate
+            source: GIT
+          environment_key: serverless
+          max_retries: 0
+          timeout_seconds: 900
+
+        # Documentación en Unity Catalog: solo si Gold pasó sus controles
+        - task_key: gold_docs
+          depends_on:
+            - task_key: gold_quality_gate
+          notebook_task:
+            notebook_path: notebooks/gold/04-gold_docs
+            source: GIT
+          environment_key: serverless
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          timeout_seconds: 900

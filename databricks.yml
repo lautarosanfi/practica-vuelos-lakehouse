@@ -1,0 +1,48 @@
+# Databricks Asset Bundle: el Job del pipeline definido como código.
+#
+#   databricks bundle validate -t dev
+#   databricks bundle deploy   -t dev     # crea / actualiza el Job en el workspace
+#   databricks bundle run      -t dev pipeline_vuelos
+#
+# El Job NO usa copias de los notebooks: ejecuta el código directamente desde la rama
+# main del repositorio de GitHub (git_source en resources/pipeline_job.yml). Un cambio
+# llega a la ejecución con un push a main.
+
+bundle:
+  name: practica-vuelos-lakehouse
+
+include:
+  - resources/*.yml
+
+# Lo que cambia entre entornos. Se pueden pisar al desplegar: --var catalog=otro_catalogo
+variables:
+  catalog:
+    description: Catálogo de Unity Catalog del entorno (bronze / silver / gold adentro)
+  start_date:
+    description: Primer día a procesar (yyyy-mm-dd)
+    default: "2015-01-01"
+  end_date:
+    description: Último día a procesar (yyyy-mm-dd)
+  raw_path:
+    description: Volume con los CSV de Kaggle (único y de solo lectura)
+    default: /Volumes/practica_vuelos/bronze/raw
+  git_branch:
+    description: Rama del repositorio que ejecuta el Job
+    default: main
+
+targets:
+  # Desarrollo: solo enero, para probar barato. En modo development el nombre del Job
+  # lleva el prefijo del usuario y el disparo programado queda en pausa.
+  dev:
+    mode: development
+    default: true
+    variables:
+      catalog: practica_vuelos_dev
+      end_date: "2015-01-31"
+
+  # Producción: el año completo, en el catálogo que se entrega.
+  prod:
+    mode: production
+    variables:
+      catalog: practica_vuelos
+      end_date: "2015-12-31"
