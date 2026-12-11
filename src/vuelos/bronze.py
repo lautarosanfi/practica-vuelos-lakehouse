@@ -94,3 +94,21 @@ def run_weather(spark, params):
     df = spark.createDataFrame(rows, ["airport_code", "start_date", "end_date", "payload_json"])
     df = _add_audit_cols(df, params["weather_api_url"], params["batch_id"])
     df.write.mode("overwrite").saveAsTable(f"{cat}.bronze.weather_raw")
+
+
+def run_holidays(spark, params):
+    """Trae los feriados de EE.UU. (API Nager.Date) de cada año del rango y guarda el JSON crudo."""
+    first_year = int(params["start_date"][:4])
+    last_year = int(params["end_date"][:4])
+
+    # Una llamada por año (para 2015 es una sola)
+    rows = []
+    for year in range(first_year, last_year + 1):
+        url = params["holidays_api_url"].format(year=year, country=params["holidays_country"])
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+        rows.append((str(year), response.text))
+
+    df = spark.createDataFrame(rows, "year STRING, payload_json STRING")
+    df = _add_audit_cols(df, params["holidays_api_url"], params["batch_id"])
+    df.write.mode("overwrite").saveAsTable(f"{params['catalog']}.bronze.holidays_raw")

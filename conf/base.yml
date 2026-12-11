@@ -7,3 +7,7 @@ weather_hourly_vars: "temperature_2m,precipitation,snowfall,wind_speed_10m,wind_
 ml_history_days: 30              # días previos usados para las tasas históricas de demora
 ml_train_end: "2015-08-31"       # train: enero a agosto
 ml_validation_end: "2015-10-31"  # validation: septiembre y octubre; test: noviembre y diciembre
+
+# Feriados (API Nager.Date)
+holidays_api_url: "https://date.nager.at/api/v3/PublicHolidays/{year}/{country}"
+holidays_country: "US"

@@ -1,0 +1,15 @@
+-- Pregunta 1: tasa de vuelos con llegada demorada 15 minutos o más, por aerolínea y mes.
+-- is_arrival_delayed_15 es NULL en cancelados/desviados y AVG ignora los NULL,
+-- así que la tasa queda calculada solo sobre vuelos completados.
+USE CATALOG practica_vuelos_dev;
+
+SELECT
+    a.airline_name,
+    d.month,
+    COUNT(*)                                      AS vuelos,
+    ROUND(AVG(f.is_arrival_delayed_15) * 100, 2)  AS tasa_demora_pct
+FROM gold.fact_flights f
+JOIN gold.dim_airline a ON f.airline_code = a.airline_code
+JOIN gold.dim_date    d ON f.date_key     = d.date_key
+GROUP BY a.airline_name, d.month
+ORDER BY d.month, tasa_demora_pct DESC;

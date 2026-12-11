@@ -17,6 +17,8 @@ import datetime
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
+from vuelos.quality import run_checks
+
 UNKNOWN_KEY = "__UNKNOWN__"
 DELAY_THRESHOLD_MIN = 15  # definición del problema: "demorado" = 15 minutos o más
 
@@ -83,9 +85,12 @@ def build_dim_airport(silver_airports):
     return reference_airports.unionByName(unknown_airport, allowMissingColumns=True)
 
 
-def build_dim_date(spark, start_date, end_date):
-    """Una fila por día del rango. day_of_week va de 1 (lunes) a 7 (domingo), igual que el dataset."""
-    return spark.sql(f"""
+def build_dim_date(spark, silver_holidays, start_date, end_date):
+    """Una fila por día del rango, marcando los feriados federales.
+
+    day_of_week va de 1 (lunes) a 7 (domingo), igual que en el dataset de vuelos.
+    """
+    calendar = spark.sql(f"""
         SELECT
             CAST(date_format(day, 'yyyyMMdd') AS INT) AS date_key,
             day                                      AS flight_date,
@@ -100,6 +105,16 @@ def build_dim_date(spark, start_date, end_date):
             SELECT explode(sequence(DATE'{start_date}', DATE'{end_date}', INTERVAL 1 DAY)) AS day
         )
     """)
+
+    # Si en un mismo día hay dos feriados, se juntan los nombres para no duplicar el día
+    holidays_by_day = silver_holidays.groupBy(F.col("holiday_date").alias("flight_date")).agg(
+        F.concat_ws(" / ", F.collect_list("holiday_name")).alias("holiday_name")
+    )
+
+    return (
+        calendar.join(holidays_by_day, "flight_date", "left")
+        .withColumn("is_holiday", F.col("holiday_name").isNotNull())
+    )
 
 
 def build_dim_weather(silver_weather):
@@ -129,20 +144,25 @@ def run_dimensions(spark, params):
     catalog = params["catalog"]
     spark.conf.set("spark.sql.session.timeZone", "UTC")  # horas locales "de pared", sin conversión
 
+    # Nota: en Gold NO usamos overwriteSchema, así no se pierden los comentarios de
+    # Unity Catalog (diccionario de datos) que se cargan con 04-gold_docs.
+
     # Aerolíneas y aeropuertos son chicas: se reescriben completas
     dim_airline = spark.table(f"{catalog}.silver.airlines")
-    dim_airline.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{catalog}.gold.dim_airline")
+    dim_airline.write.mode("overwrite").saveAsTable(f"{catalog}.gold.dim_airline")
 
     dim_airport = build_dim_airport(spark.table(f"{catalog}.silver.airports"))
-    dim_airport.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{catalog}.gold.dim_airport")
+    dim_airport.write.mode("overwrite").saveAsTable(f"{catalog}.gold.dim_airport")
 
     # La fecha se carga por rango para que la tabla no se achique al correr mes a mes
-    dim_date = build_dim_date(spark, params["start_date"], params["end_date"])
+    dim_date = build_dim_date(
+        spark, spark.table(f"{catalog}.silver.holidays"), params["start_date"], params["end_date"]
+    )
     write_date_range(dim_date, f"{catalog}.gold.dim_date", "flight_date", params["start_date"], params["end_date"])
 
     # El clima de Silver ya acumula todos los rangos cargados, así que se reescribe completo
     dim_weather = build_dim_weather(spark.table(f"{catalog}.silver.weather_hourly"))
-    dim_weather.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{catalog}.gold.dim_weather")
+    dim_weather.write.mode("overwrite").saveAsTable(f"{catalog}.gold.dim_weather")
 
 
 # ---------------------------------------------------------------------------
@@ -266,7 +286,7 @@ def data_split(train_end, validation_end):
     )
 
 
-def build_ml_training(silver_flights, silver_weather, params):
+def build_ml_training(silver_flights, silver_weather, silver_holidays, params):
     """Una fila por vuelo completado con clima en el origen; solo predictoras previas a la salida."""
     history_days = params["ml_history_days"]
 
@@ -296,6 +316,17 @@ def build_ml_training(silver_flights, silver_weather, params):
     flights = flights.withColumn("departure_hour", F.date_trunc("hour", "scheduled_departure_local"))
     flights_with_weather = flights.join(origin_weather, ["origin_airport", "departure_hour"], "inner")
 
+    # Feriados: el calendario se conoce de antemano, así que no es fuga de información
+    holiday_dates = (
+        silver_holidays.select(F.col("holiday_date").alias("flight_date"))
+        .distinct()
+        .withColumn("is_holiday", F.lit(True))
+    )
+    flights_with_weather = (
+        flights_with_weather.join(holiday_dates, "flight_date", "left")
+        .withColumn("is_holiday", F.coalesce("is_holiday", F.lit(False)))
+    )
+
     # Selección final: NO se incluye ninguna columna de operación real, estado final ni causas
     # de retraso (departure_delay_min, arrival_delay_min, is_cancelled, etc.)
     return flights_with_weather.select(
@@ -307,6 +338,7 @@ def build_ml_training(silver_flights, silver_weather, params):
         F.month("flight_date").alias("month"),
         "day_of_week",
         (F.col("day_of_week") >= 6).alias("is_weekend"),
+        "is_holiday",
         F.hour("scheduled_departure_local").alias("departure_hour_of_day"),
         # Ruta y programación
         "airline_code",
@@ -375,8 +407,9 @@ def run_ml_training(spark, params):
         F.col("flight_date").between(history_start, end_date)
     )
     silver_weather = spark.table(f"{catalog}.silver.weather_hourly")
+    silver_holidays = spark.table(f"{catalog}.silver.holidays")
 
-    ml_training = build_ml_training(silver_flights, silver_weather, params).filter(
+    ml_training = build_ml_training(silver_flights, silver_weather, silver_holidays, params).filter(
         F.col("flight_date").between(start_date, end_date)
     )
     ml_table = f"{catalog}.gold.ml_flight_delay_training"
@@ -394,3 +427,74 @@ def run_ml_training(spark, params):
         .option("replaceWhere", f"start_date = '{start_date}' AND end_date = '{end_date}'")
         .saveAsTable(f"{catalog}.gold.ml_row_accounting")
     )
+
+
+# ---------------------------------------------------------------------------
+# Quality Gate de Gold
+# ---------------------------------------------------------------------------
+
+def orphan_check(catalog, fact_column, dimension_table, dimension_column, date_filter):
+    """Control de integridad referencial: cuenta vuelos cuya clave no existe en la dimensión.
+
+    Hace falta porque en Unity Catalog las PK/FK son solo informativas: nadie las hace cumplir.
+    """
+    return {
+        "name": f"huerfanos_{fact_column}",
+        "severity": "critical",
+        "query": f"""
+            SELECT COUNT(*) AS total, SUM(IF(d.{dimension_column} IS NULL, 1, 0)) AS failed
+            FROM {catalog}.gold.fact_flights f
+            LEFT JOIN {catalog}.gold.{dimension_table} d ON f.{fact_column} = d.{dimension_column}
+            WHERE f.{date_filter}
+        """,
+    }
+
+
+def build_gold_quality_checks(catalog, start_date, end_date):
+    """Controles de Gold para el rango de fechas procesado."""
+    in_range = f"flight_date BETWEEN '{start_date}' AND '{end_date}'"
+
+    return [
+        # fact_flights debe tener exactamente un registro por cada vuelo de Silver
+        {
+            "name": "fact_flights_igual_a_silver",
+            "severity": "critical",
+            "query": f"""
+                SELECT
+                    (SELECT COUNT(*) FROM {catalog}.silver.flights WHERE {in_range}) AS total,
+                    ABS((SELECT COUNT(*) FROM {catalog}.silver.flights WHERE {in_range})
+                        - (SELECT COUNT(*) FROM {catalog}.gold.fact_flights WHERE {in_range})) AS failed
+            """,
+        },
+        # Integridad referencial: todo vuelo se une con cada una de sus dimensiones
+        orphan_check(catalog, "date_key", "dim_date", "date_key", in_range),
+        orphan_check(catalog, "airline_code", "dim_airline", "airline_code", in_range),
+        orphan_check(catalog, "origin_airport_key", "dim_airport", "airport_code", in_range),
+        orphan_check(catalog, "destination_airport_key", "dim_airport", "airport_code", in_range),
+        orphan_check(catalog, "weather_key", "dim_weather", "weather_key", in_range),
+        # La tabla de ML no puede tener vuelos repetidos
+        {
+            "name": "ml_sin_duplicados",
+            "severity": "critical",
+            "query": f"""
+                SELECT COUNT(*) AS total, COUNT(*) - COUNT(DISTINCT flight_id) AS failed
+                FROM {catalog}.gold.ml_flight_delay_training WHERE {in_range}
+            """,
+        },
+        # Informativo: cuántos vuelos quedaron sin clima (origen fuera de los 50 aeropuertos)
+        {
+            "name": "vuelos_sin_clima",
+            "severity": "warning",
+            "query": f"""
+                SELECT COUNT(*) AS total, SUM(IF(weather_key = '{UNKNOWN_KEY}', 1, 0)) AS failed
+                FROM {catalog}.gold.fact_flights WHERE {in_range}
+            """,
+        },
+    ]
+
+
+def run_gold_quality_gate(spark, params):
+    """Corre los controles de Gold, guarda el resultado en gold.dq_results y frena si falla un crítico."""
+    catalog = params["catalog"]
+    checks = build_gold_quality_checks(catalog, params["start_date"], params["end_date"])
+    run_checks(spark, checks, f"{catalog}.gold.dq_results", params["batch_id"], "Gold")

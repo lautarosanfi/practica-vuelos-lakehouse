@@ -15,6 +15,8 @@ Decisiones importantes:
 
 from pyspark.sql import functions as F
 
+from vuelos.quality import run_checks
+
 # Schema del JSON que devuelve Open-Meteo (solo los campos que usamos)
 WEATHER_JSON_SCHEMA = """
     timezone STRING,
@@ -28,6 +30,9 @@ WEATHER_JSON_SCHEMA = """
         cloud_cover: ARRAY<DOUBLE>
     >
 """
+
+# Schema del JSON de Nager.Date: una lista de feriados ('global' = true es feriado federal)
+HOLIDAYS_JSON_SCHEMA = "ARRAY<STRUCT<date: STRING, name: STRING, global: BOOLEAN>>"
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +258,32 @@ def run_weather(spark, params):
 
 
 # ---------------------------------------------------------------------------
+# Feriados
+# ---------------------------------------------------------------------------
+
+def transform_holidays(bronze_holidays):
+    """Pasa el JSON de Nager.Date a una fila por feriado federal."""
+    holidays = bronze_holidays.select(
+        F.explode(F.from_json("payload_json", HOLIDAYS_JSON_SCHEMA)).alias("holiday")
+    )
+    return (
+        holidays.filter(F.col("holiday.global"))  # solo feriados federales (no los de un estado)
+        .select(
+            F.to_date("holiday.date").alias("holiday_date"),
+            F.col("holiday.name").alias("holiday_name"),
+        )
+        .dropDuplicates(["holiday_date", "holiday_name"])
+    )
+
+
+def run_holidays(spark, params):
+    """Carga silver.holidays (tabla chica: se reescribe completa)."""
+    catalog = params["catalog"]
+    holidays = transform_holidays(spark.table(f"{catalog}.bronze.holidays_raw"))
+    holidays.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{catalog}.silver.holidays")
+
+
+# ---------------------------------------------------------------------------
 # Quality Gate
 # ---------------------------------------------------------------------------
 
@@ -313,33 +344,7 @@ def build_quality_checks(catalog, start_date, end_date):
 
 
 def run_quality_gate(spark, params):
-    """Corre los controles, guarda el resultado en silver.dq_results y frena si falla un crítico."""
+    """Corre los controles de Silver, guarda el resultado en silver.dq_results y frena si falla un crítico."""
     catalog = params["catalog"]
-    batch_id = params["batch_id"]
     checks = build_quality_checks(catalog, params["start_date"], params["end_date"])
-
-    results = []
-    for check in checks:
-        row = spark.sql(check["query"]).first()
-        total_rows = int(row["total"] or 0)
-        failed_rows = int(row["failed"] or 0)
-        passed = failed_rows == 0
-        results.append((batch_id, check["name"], check["severity"], total_rows, failed_rows, passed))
-
-    results_df = spark.createDataFrame(
-        results,
-        "batch_id STRING, check_name STRING, severity STRING, total_rows LONG, failed_rows LONG, passed BOOLEAN",
-    ).withColumn("checked_at", F.current_timestamp())
-
-    # Reemplazamos los resultados de este batch: si se re-ejecuta, no se duplican
-    (
-        results_df.write.format("delta")
-        .mode("overwrite")
-        .option("replaceWhere", f"batch_id = '{batch_id}'")
-        .saveAsTable(f"{catalog}.silver.dq_results")
-    )
-    results_df.show(truncate=False)
-
-    failed_critical = [name for (_, name, severity, _, _, passed) in results if severity == "critical" and not passed]
-    if failed_critical:
-        raise RuntimeError(f"Quality Gate Silver: fallaron controles críticos: {', '.join(failed_critical)}")
+    run_checks(spark, checks, f"{catalog}.silver.dq_results", params["batch_id"], "Silver")
