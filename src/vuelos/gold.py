@@ -22,6 +22,15 @@ from vuelos.quality import run_checks
 UNKNOWN_KEY = "__UNKNOWN__"
 DELAY_THRESHOLD_MIN = 15  # definición del problema: "demorado" = 15 minutos o más
 
+# Columnas de Silver que describen la operación real, el estado final o las causas del retraso.
+# Nunca pueden ser predictoras en la tabla de ML (se verifica en el Quality Gate y en los tests).
+LEAKY_COLUMNS = [
+    "departure_delay_min", "arrival_delay_min", "taxi_out_min", "taxi_in_min", "air_time_min",
+    "elapsed_time_min", "is_cancelled", "is_diverted", "cancellation_reason",
+    "air_system_delay_min", "security_delay_min", "airline_delay_min",
+    "late_aircraft_delay_min", "weather_delay_min",
+]
+
 
 # ---------------------------------------------------------------------------
 # Funciones auxiliares
@@ -47,6 +56,18 @@ def precipitation_category(precipitation_column):
     )
 
 
+def snowfall_category(snowfall_column):
+    """Agrupa la nieve caída en la hora (cm) en categorías fáciles de analizar."""
+    snowfall = F.col(snowfall_column)
+    return (
+        F.when(snowfall.isNull(), "unknown")
+        .when(snowfall == 0, "none")
+        .when(snowfall < 1.3, "light")
+        .when(snowfall < 2.5, "moderate")
+        .otherwise("heavy")
+    )
+
+
 def wind_category(wind_column):
     """Agrupa la velocidad del viento (km/h) en categorías fáciles de analizar."""
     wind = F.col(wind_column)
@@ -58,12 +79,22 @@ def wind_category(wind_column):
     )
 
 
+def write_full_table(dataframe, table_name):
+    """Reescribe la tabla completa (para tablas chicas o que ya acumulan todos los rangos).
+
+    Se usa mergeSchema y NO overwriteSchema: así se pueden sumar columnas y no se pierden
+    los comentarios de Unity Catalog (diccionario de datos) cargados con 04-gold_docs.
+    """
+    dataframe.write.format("delta").mode("overwrite").option("mergeSchema", "true").saveAsTable(table_name)
+
+
 def write_date_range(dataframe, table_name, date_column, start_date, end_date):
     """Escribe reemplazando solo el rango de fechas procesado (re-ejecutar no duplica)."""
     (
         dataframe.write.format("delta")
         .mode("overwrite")
         .option("replaceWhere", f"{date_column} BETWEEN '{start_date}' AND '{end_date}'")
+        .option("mergeSchema", "true")  # permite sumar columnas nuevas sin borrar la tabla
         .saveAsTable(table_name)
     )
 
@@ -130,11 +161,12 @@ def build_dim_weather(silver_weather):
         "wind_gusts_kmh",
         "cloud_cover_pct",
         precipitation_category("precipitation_mm").alias("precipitation_category"),
+        snowfall_category("snowfall_cm").alias("snowfall_category"),
         wind_category("wind_speed_kmh").alias("wind_category"),
     )
     unknown_weather = silver_weather.sparkSession.createDataFrame(
-        [(UNKNOWN_KEY, "unknown", "unknown")],
-        "weather_key STRING, precipitation_category STRING, wind_category STRING",
+        [(UNKNOWN_KEY, "unknown", "unknown", "unknown")],
+        "weather_key STRING, precipitation_category STRING, snowfall_category STRING, wind_category STRING",
     )
     return hourly_weather.unionByName(unknown_weather, allowMissingColumns=True)
 
@@ -144,15 +176,12 @@ def run_dimensions(spark, params):
     catalog = params["catalog"]
     spark.conf.set("spark.sql.session.timeZone", "UTC")  # horas locales "de pared", sin conversión
 
-    # Nota: en Gold NO usamos overwriteSchema, así no se pierden los comentarios de
-    # Unity Catalog (diccionario de datos) que se cargan con 04-gold_docs.
-
     # Aerolíneas y aeropuertos son chicas: se reescriben completas
     dim_airline = spark.table(f"{catalog}.silver.airlines")
-    dim_airline.write.mode("overwrite").saveAsTable(f"{catalog}.gold.dim_airline")
+    write_full_table(dim_airline, f"{catalog}.gold.dim_airline")
 
     dim_airport = build_dim_airport(spark.table(f"{catalog}.silver.airports"))
-    dim_airport.write.mode("overwrite").saveAsTable(f"{catalog}.gold.dim_airport")
+    write_full_table(dim_airport, f"{catalog}.gold.dim_airport")
 
     # La fecha se carga por rango para que la tabla no se achique al correr mes a mes
     dim_date = build_dim_date(
@@ -162,7 +191,7 @@ def run_dimensions(spark, params):
 
     # El clima de Silver ya acumula todos los rangos cargados, así que se reescribe completo
     dim_weather = build_dim_weather(spark.table(f"{catalog}.silver.weather_hourly"))
-    dim_weather.write.mode("overwrite").saveAsTable(f"{catalog}.gold.dim_weather")
+    write_full_table(dim_weather, f"{catalog}.gold.dim_weather")
 
 
 # ---------------------------------------------------------------------------
@@ -212,12 +241,24 @@ def build_fact_flights(silver_flights, dim_airport, dim_weather):
         "scheduled_time_min",
         "departure_delay_min",
         "arrival_delay_min",
+        "taxi_out_min",
+        "air_time_min",
+        # Causas del retraso (minutos atribuidos a cada causa; solo en vuelos demorados 15+ min)
+        "air_system_delay_min",
+        "security_delay_min",
+        "airline_delay_min",
+        "late_aircraft_delay_min",
+        "weather_delay_min",
+        # Indicadores de estado y puntualidad
         "is_cancelled",
         "is_diverted",
+        "cancellation_reason",
         # 1/0 solo para vuelos completados; NULL para cancelados/desviados.
         # Así AVG(is_arrival_delayed_15) da directamente la tasa de demora sobre completados.
         F.when(is_completed, (F.col("arrival_delay_min") >= DELAY_THRESHOLD_MIN).cast("int"))
         .alias("is_arrival_delayed_15"),
+        F.when(~F.col("is_cancelled"), (F.col("departure_delay_min") >= DELAY_THRESHOLD_MIN).cast("int"))
+        .alias("is_departure_delayed_15"),
     )
 
 
@@ -250,11 +291,16 @@ def completed_flights(flights):
     )
 
 
-def add_history_delay_rate(flights, group_columns, feature_name, history_days):
-    """Agrega la tasa de vuelos demorados de los `history_days` días ANTERIORES al vuelo.
+def add_history_features(flights, group_columns, feature_prefix, history_days):
+    """Agrega dos predictoras históricas de los `history_days` días ANTERIORES al vuelo:
+
+    - <prefijo>_delay_rate_hist: tasa de vuelos demorados 15+ min.
+    - <prefijo>_flights_hist: cantidad de vuelos en que se basa esa tasa (para saber si
+      es confiable: no es lo mismo una tasa sobre 3 vuelos que sobre 3.000).
 
     Ejemplo: para un vuelo del 15/03 con 30 días, usa los vuelos del 13/02 al 14/03.
     La ventana termina el día anterior (-1), así nunca mira el mismo día ni el futuro.
+    Si no hay vuelos previos (ej. una ruta nueva) ambas quedan en NULL.
     """
     daily_stats = (
         flights.groupBy(*group_columns, "flight_date")
@@ -268,11 +314,14 @@ def add_history_delay_rate(flights, group_columns, feature_name, history_days):
 
     previous_days = Window.partitionBy(*group_columns).orderBy("day_number").rangeBetween(-history_days, -1)
 
+    previous_flights = F.sum("day_flights").over(previous_days)
+    previous_delayed_flights = F.sum("day_delayed_flights").over(previous_days)
+
     history = daily_stats.select(
         *group_columns,
         "flight_date",
-        (F.sum("day_delayed_flights").over(previous_days) / F.sum("day_flights").over(previous_days))
-        .alias(feature_name),
+        (previous_delayed_flights / previous_flights).alias(f"{feature_prefix}_delay_rate_hist"),
+        previous_flights.alias(f"{feature_prefix}_flights_hist"),
     )
     return flights.join(history, group_columns + ["flight_date"], "left")
 
@@ -295,11 +344,9 @@ def build_ml_training(silver_flights, silver_weather, silver_holidays, params):
     )
 
     # Históricos (se calculan antes de filtrar por clima, con todos los vuelos completados)
-    flights = add_history_delay_rate(flights, ["airline_code"], "airline_delay_rate_hist", history_days)
-    flights = add_history_delay_rate(flights, ["origin_airport"], "origin_delay_rate_hist", history_days)
-    flights = add_history_delay_rate(
-        flights, ["origin_airport", "destination_airport"], "route_delay_rate_hist", history_days
-    )
+    flights = add_history_features(flights, ["airline_code"], "airline", history_days)
+    flights = add_history_features(flights, ["origin_airport"], "origin", history_days)
+    flights = add_history_features(flights, ["origin_airport", "destination_airport"], "route", history_days)
 
     # Clima en el origen a la hora de salida programada (supuesto: pronóstico perfecto).
     # Inner join: la consigna pide solo vuelos con clima disponible en el origen.
@@ -355,8 +402,11 @@ def build_ml_training(silver_flights, silver_weather, silver_holidays, params):
         "cloud_cover_pct",
         # Comportamiento histórico previo
         "airline_delay_rate_hist",
+        "airline_flights_hist",
         "origin_delay_rate_hist",
+        "origin_flights_hist",
         "route_delay_rate_hist",
+        "route_flights_hist",
     )
 
 
@@ -369,26 +419,49 @@ def build_row_accounting(spark, flights_in_range, final_rows, batch_id, start_da
         F.sum(
             (~F.col("is_cancelled") & ~F.col("is_diverted") & F.col("arrival_delay_min").isNull()).cast("int")
         ).alias("without_arrival_delay"),
+        F.sum(
+            (~F.col("is_cancelled") & ~F.col("is_diverted") & F.col("arrival_delay_min").isNotNull()
+             & ~F.col("origin_is_iata")).cast("int")
+        ).alias("numeric_origin"),
     ).first()
 
     total = counts["total"]
     cancelled = counts["cancelled"] or 0
     diverted = counts["diverted"] or 0
     without_arrival_delay = counts["without_arrival_delay"] or 0
-    completed = total - cancelled - diverted - without_arrival_delay
+    numeric_origin = counts["numeric_origin"] or 0
+    completed_with_iata_origin = total - cancelled - diverted - without_arrival_delay - numeric_origin
 
     steps = [
         (1, "vuelos en Silver para el rango", total, "entran"),
         (2, "excluidos: cancelados", cancelled, "no llegaron, no hay objetivo"),
         (3, "excluidos: desviados", diverted, "no llegaron al destino programado"),
         (4, "excluidos: sin retraso de llegada", without_arrival_delay, "objetivo no definido"),
-        (5, "excluidos: sin clima en el origen", completed - final_rows, "origen fuera de los 50 aeropuertos con clima"),
-        (6, "filas en ml_flight_delay_training", final_rows, "resultado"),
+        (5, "excluidos: origen con código numérico", numeric_origin,
+         "código que no es IATA (octubre 2015): no se puede unir con el clima"),
+        (6, "excluidos: origen sin clima", completed_with_iata_origin - final_rows,
+         "origen fuera de los 50 aeropuertos con clima"),
+        (7, "filas en ml_flight_delay_training", final_rows, "resultado"),
     ]
     rows = [(batch_id, start_date, end_date, *step) for step in steps]
     return spark.createDataFrame(
         rows,
         "batch_id STRING, start_date STRING, end_date STRING, step_order INT, step STRING, row_count LONG, reason STRING",
+    )
+
+
+def build_split_summary(ml_training):
+    """Filas, vuelos demorados y tasa de demora por partición (train / validation / test)."""
+    return (
+        ml_training.groupBy("split")
+        .agg(
+            F.count("*").alias("row_count"),
+            F.sum("target_arrival_delayed_15").alias("delayed_flights"),
+            F.round(F.avg("target_arrival_delayed_15"), 4).alias("delayed_rate"),
+            F.min("flight_date").alias("first_date"),
+            F.max("flight_date").alias("last_date"),
+        )
+        .orderBy("first_date")
     )
 
 
@@ -427,6 +500,13 @@ def run_ml_training(spark, params):
         .option("replaceWhere", f"start_date = '{start_date}' AND end_date = '{end_date}'")
         .saveAsTable(f"{catalog}.gold.ml_row_accounting")
     )
+    row_accounting.show(truncate=False)
+
+    # Balance de clases por partición (sobre toda la tabla): sirve para decidir cómo tratar
+    # el desbalance (ej. pesos por clase) y para mostrarlo en el informe
+    split_summary = build_split_summary(spark.table(ml_table))
+    write_full_table(split_summary, f"{catalog}.gold.ml_split_summary")
+    split_summary.show(truncate=False)
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +533,7 @@ def orphan_check(catalog, fact_column, dimension_table, dimension_column, date_f
 def build_gold_quality_checks(catalog, start_date, end_date):
     """Controles de Gold para el rango de fechas procesado."""
     in_range = f"flight_date BETWEEN '{start_date}' AND '{end_date}'"
+    leaky_columns_sql = ", ".join(f"'{column}'" for column in LEAKY_COLUMNS)
 
     return [
         # fact_flights debe tener exactamente un registro por cada vuelo de Silver
@@ -478,6 +559,24 @@ def build_gold_quality_checks(catalog, start_date, end_date):
             "severity": "critical",
             "query": f"""
                 SELECT COUNT(*) AS total, COUNT(*) - COUNT(DISTINCT flight_id) AS failed
+                FROM {catalog}.gold.ml_flight_delay_training WHERE {in_range}
+            """,
+        },
+        # Regla que no se negocia: ninguna columna con información posterior a la salida
+        {
+            "name": "ml_sin_columnas_con_fuga",
+            "severity": "critical",
+            "query": f"""
+                SELECT COUNT(*) AS total, SUM(IF(column_name IN ({leaky_columns_sql}), 1, 0)) AS failed
+                FROM {catalog}.information_schema.columns
+                WHERE table_schema = 'gold' AND table_name = 'ml_flight_delay_training'
+            """,
+        },
+        {
+            "name": "ml_objetivo_no_nulo",
+            "severity": "critical",
+            "query": f"""
+                SELECT COUNT(*) AS total, SUM(IF(target_arrival_delayed_15 IS NULL, 1, 0)) AS failed
                 FROM {catalog}.gold.ml_flight_delay_training WHERE {in_range}
             """,
         },
