@@ -12,6 +12,7 @@ de EE.UU. de 2015. Integra tres fuentes y publica dos productos de datos:
  Fuentes                    Bronze (texto crudo)        Silver (tipado y limpio)      Gold
  ─────────────────────      ────────────────────        ────────────────────────      ──────────────────────────
  flights.csv  (Kaggle) ──►  flights_raw          ──►    flights               ──┬─►  fact_flights
+                                                        airport_code_map        │
  airlines.csv (Kaggle) ──►  airlines_raw         ──►    airlines              ──┼─►  dim_airline
  airports.csv (Kaggle) ──►  airports_raw         ──►    airports              ──┼─►  dim_airport
  Open-Meteo   (API)    ──►  weather_raw          ──►    weather_hourly        ──┼─►  dim_weather
@@ -19,30 +20,38 @@ de EE.UU. de 2015. Integra tres fuentes y publica dos productos de datos:
                             ingestion_log               dq_results              └─►  ml_flight_delay_training
                             rejected_records                                          ml_row_accounting
                                                                                       ml_split_summary
+                                                                                      ml_data_dictionary
                                                                                       dq_results
 ```
 
-Un catálogo de Unity Catalog por entorno (`practica_vuelos_dev`, …) con un esquema por capa:
-`bronze`, `silver` y `gold`. Los CSV se suben a un volume (`raw_path`).
+Un catálogo de Unity Catalog por entorno (`practica_vuelos_dev` para desarrollo, `practica_vuelos`
+para la entrega) con un esquema por capa: `bronze`, `silver` y `gold`. Los CSV viven en un único
+volume externo de solo lectura (`practica_vuelos.bronze.raw`) que leen los dos entornos.
 
 ## Estructura del repositorio
 
 ```
+databricks.yml         Databricks Asset Bundle: variables y entornos (dev / prod)
+resources/
+  pipeline_job.yml       el Job de Lakeflow como código (tareas, dependencias, reintentos, trigger...)
 conf/base.yml          configuración estable (URLs, variables de clima, cortes del modelo)
 src/vuelos/            lógica del pipeline (módulos Python importables)
-  config.py              parámetros: widgets / parámetros del Job + conf/base.yml
-  bronze.py              ingesta cruda, trazabilidad, log de ingesta y registros rechazados
-  silver.py              tipado, limpieza, claves, clima por hora y feriados + Quality Gate
+  config.py              parámetros: conf/base.yml + widgets / parámetros del Job, validados
+  bronze.py              ingesta cruda, trazabilidad, log de ingesta, rechazos y APIs con reintentos
+  silver.py              tipado, claves, traducción de códigos, clima con horario de verano + Quality Gate
   gold.py                modelo estrella, tabla de ML, registro de filas + Quality Gate
-  gold_docs.py           diccionario de datos (comentarios de Unity Catalog) y permisos
+  gold_docs.py           diccionario de datos, claves PK/FK informativas y permisos en Unity Catalog
   quality.py             motor común de controles de calidad (critical / warning)
-notebooks/             puntos de entrada delgados del Job (5 líneas: leen parámetros y llaman a src/)
-sql/gold_a/            las 3 consultas analíticas sobre el modelo estrella
-tests/                 tests automáticos de la lógica de transformación (pytest + Spark local)
+  setup_uc.py            External Location, catálogo, esquemas y volume (una vez por entorno)
+  ml_baseline.py         modelo base opcional con MLflow
+notebooks/             puntos de entrada delgados del Job: una celda que explica la tarea y otra
+                       que llama a una función de src/ (sin lógica en celdas)
+  setup/                 setup de Unity Catalog (fuera del Job)
+  bronze/ silver/ gold/  tareas del Job
+  ml/                    modelo base (fuera del Job: necesita runtime de ML)
+sql/gold_a/            las consultas analíticas sobre el modelo estrella
+tests/                 tests automáticos (pytest + Spark local, sin Databricks)
 ```
-
-Los notebooks no tienen lógica: solo llaman a una función de `src/vuelos`. Así el código se
-puede probar sin Databricks y no se repite en celdas.
 
 ## Parámetros
 
@@ -51,49 +60,109 @@ puede probar sin Databricks y no se repite en celdas.
 | `catalog` | Job / widget | Entorno: el mismo Job corre contra otro catálogo |
 | `start_date`, `end_date` | Job / widget | Rango temporal a procesar |
 | `raw_path` | Job / widget | Volume donde están los CSV |
-| `batch_id` | Job / widget | Id del lote; en el Job es `{{job.run_id}}` para que cada corrida sea única |
+| `batch_id` | Job / widget | Id del lote; en el Job es `{{job.run_id}}` (un repair run conserva el mismo) |
 | `force_fail` | Job / widget | `true` hace fallar el Quality Gate de Silver (demo de repair run) |
-| Resto (APIs, variables, cortes de ML, permiso de lectura) | `conf/base.yml` | Configuración estable, separada del código |
+| Resto (APIs, límites, variables, cortes de ML, permiso de lectura) | `conf/base.yml` | Configuración estable, separada del código |
 
-Por defecto (widgets) se procesa solo enero de 2015 en `practica_vuelos_dev`, para probar sin gastar.
+- Primero se lee `conf/base.yml` y encima los parámetros del Job: un parámetro del Job siempre gana.
+- Todos se **validan** antes de usarse (nombre de catálogo, formato y orden de fechas, lote, ruta del
+  volume, `force_fail`): varios terminan dentro de sentencias SQL y un valor mal escrito tiene que
+  frenar la corrida con un mensaje claro.
+- Por defecto (widgets) se procesa solo enero de 2015 en `practica_vuelos_dev`, para probar sin gastar.
+
+## Infraestructura
+
+En un único Resource Group de Azure:
+- Workspace de Azure Databricks (con Unity Catalog).
+- Storage Account ADLS Gen2 con un contenedor `lakehouse`.
+- Access Connector for Azure Databricks con el rol *Storage Blob Data Contributor* sobre la cuenta,
+  registrado en Unity Catalog como Storage Credential.
+
+El resto lo crea `notebooks/setup/00-setup_unity_catalog` (idempotente, una vez por entorno):
+una External Location sobre el contenedor, el catálogo, los esquemas y el volume `raw`.
+
+```
+lakehouse/
+├── raw/                    CSV originales (volume externo practica_vuelos.bronze.raw)
+├── catalogs/<catálogo>/    raíz administrada de cada catálogo
+├── bronze/<catálogo>/      tablas de bronze de cada entorno
+├── silver/<catálogo>/
+└── gold/<catálogo>/
+```
 
 ## Decisiones por capa
 
 ### Bronze: copia fiel y trazable
 - Todo se guarda como **texto** (`inferSchema=false`); los tipos se resuelven en Silver.
-- Cada fila tiene `_source_file`, `_ingested_at` y `_batch_id`.
+- Cada fila tiene `_source_file` (en los CSV, la ruta real leída: `_metadata.file_path`),
+  `_ingested_at` y `_batch_id`.
+- `flights_raw` está **particionada por mes**: reemplazar un mes no reescribe los demás.
 - **Lo que no se pudo ingestar** queda registrado:
   - `bronze.rejected_records`: filas del CSV mal formadas (modo `PERMISSIVE` + `_corrupt_record`).
-  - `bronze.ingestion_log`: una fila por cada carga o llamada a API, con estado `OK` / `FAILED` y el motivo.
-- **APIs**: reintentos con espera exponencial ante HTTP 429 y 5xx. Antes de llamar a Open-Meteo
-  se calcula el peso de la consulta (`ubicaciones × días/14 × variables/10`) y se frena si supera
-  `weather_max_weight`. Un año completo para 50 aeropuertos pesa ≈ 782 de las 10.000 llamadas diarias.
-- **Clima**: solo para los 50 aeropuertos de origen con más vuelos **dentro del rango procesado**,
-  en tandas de 10 ubicaciones por llamada, con `timezone=auto` (horas locales, igual que los vuelos).
+    Se reemplazan por fuente, así re-ejecutar (con otro `batch_id`) no las duplica.
+  - `bronze.ingestion_log`: una fila por carga o llamada a API, con estado `OK` / `FAILED` / `SKIPPED`
+    y el motivo. También queda `FAILED` si falta un archivo o se corta la red.
+- **APIs**: reintentos ante HTTP 429, errores 5xx y fallas de red (timeout, conexión cortada), con la
+  espera que pida la API (`Retry-After`) o espera exponencial; no se espera después del último
+  intento y un 4xx no se reintenta.
+- **Clima (Open-Meteo)**:
+  - Solo para los 50 aeropuertos de origen con más vuelos, contando **todos los meses cargados**: el
+    universo no cambia aunque se procese mes por mes. Tandas de 10 ubicaciones por llamada.
+  - Antes de llamar se calcula el peso (`ubicaciones × días/14 × variables/10`) y se frena si supera
+    `weather_max_weight`. Un año completo para 50 aeropuertos pesa ≈ 790 de las 10.000 llamadas diarias.
+  - Entre llamadas se espera lo necesario para no pasar el **límite por minuto** (600): una tanda de 10
+    aeropuertos por un año pesa ≈ 156, así que la pausa es de ≈ 16 s.
+  - Cada tanda se guarda apenas llega y reemplaza solo **esos aeropuertos** de ese rango; los
+    aeropuertos ya cargados no se vuelven a pedir. Si una tanda falla, lo demás queda guardado y un
+    reintento del Job solo pide lo que falta.
+  - Se pide un día de más a cada lado del rango (ver horario de verano en Silver).
 
 ### Silver: visión única, tipada y con claves
 - `try_cast` en vez de `cast`: un valor inválido queda en NULL en vez de romper el pipeline
-  (Serverless corre en modo ANSI).
-- Horas `hhmm` → minutos desde medianoche; `2400` = 1440, cae en el día siguiente.
-- `scheduled_departure_local` = fecha + minutos programados, en **hora local de pared** del aeropuerto
-  (la sesión usa UTC para que Spark no la corra por cambios de horario).
-- `flight_id` = SHA-256 de fecha, aerolínea, número, origen, destino y hora programada.
-- Los aeropuertos con **código numérico** (octubre 2015) no se borran: se marcan con
-  `origin_is_iata` / `destination_is_iata = false`.
-- Se conservan todas las columnas útiles de la fuente, incluidas operación real y causas del
-  retraso (para analítica); en Gold B se excluyen explícitamente.
+  (Serverless corre en modo ANSI). Horas `hhmm` → minutos desde medianoche (`2400` = 1440, cae en el
+  día siguiente; minutos ≥ 60 u horas > 24 quedan en NULL).
+- **Horas como `TIMESTAMP_NTZ`** (sin zona horaria): `scheduled_departure_local` es la hora de pared
+  del aeropuerto. Spark no la corre según la zona de la sesión, así que no hace falta forzar UTC y el
+  resultado es el mismo en cualquier cluster o SQL Warehouse.
+- **Clima y horario de verano**: Open-Meteo devuelve toda la serie con el desfase de la hora *estándar*
+  (en Atlanta, GMT-5 también en julio), mientras que los vuelos están en hora de pared (GMT-4 en
+  verano). Sin corregirlo, de marzo a octubre el clima "de las 07:00" sería el de las 08:00 locales:
+  posterior a la salida, o sea **fuga de información** en la tabla de ML. Se calcula
+  `observed_at_utc` (hora de la API − `utc_offset_seconds`) y de ahí `observed_at_local` con la zona del
+  aeropuerto. El día que se adelanta el reloj tiene 23 horas; el día que se atrasa, la 01:00 repetida
+  se guarda una vez (la primera).
+- **Códigos numéricos de octubre**: en el dataset, **todo octubre** trae los aeropuertos con códigos
+  numéricos (ej. `10397`) en vez de IATA. Sin traducirlos, octubre queda sin clima, fuera de la tabla de
+  ML (la partición de validación quedaba solo con septiembre) y los históricos de origen y ruta de
+  noviembre quedaban vacíos. Se traducen con `silver.airport_code_map`:
+  - Un vuelo de itinerario (aerolínea + número + distancia + hora programada) vuela el mismo par
+    origen-destino todo el año. Se cruzan los vuelos de octubre con los de los demás meses y cada
+    coincidencia es un voto; un código se traduce solo si un IATA junta al menos el 80 % de sus votos.
+  - Validación con el dataset real: ocultando los códigos de noviembre, se tradujeron **bien 300 de 300
+    códigos** (99,9 % de los vuelos). En octubre se traduce el **99,8 %** de los vuelos.
+  - Se conserva el código original (`origin_airport_source_code`) y se marca qué se tradujo
+    (`origin_code_mapped`). Lo que no se pudo traducir no se borra: queda con `origin_is_iata = false`.
+  - `flight_id` se arma con los códigos originales: no cambia aunque cambie la traducción.
+- `flight_id` = SHA-256 de fecha, aerolínea, número, origen, destino y hora programada. No se eliminan
+  duplicados en silencio: si apareciera uno, el Quality Gate frena (en el dataset real no hay).
+- Se conservan las columnas de operación real y causas del retraso (para analítica); en Gold B se
+  excluyen explícitamente.
 
 ### Gold A: modelo estrella
 - **Grano** de `fact_flights`: un vuelo programado (incluye cancelados y desviados).
-- **Claves naturales** (códigos IATA, `date_key` yyyyMMdd, `weather_key` = aeropuerto|hora):
-  son estables, legibles y no necesitan una tabla de mapeo.
-- **Integridad referencial**: todos los joins son `left`; si no hay match la clave pasa al
-  miembro `__UNKNOWN__` de la dimensión (aeropuertos con código numérico y vuelos sin clima).
+- **Claves naturales** (códigos IATA, `date_key` yyyyMMdd, `weather_key` = aeropuerto|hora local):
+  estables, legibles y sin tabla de mapeo. Se cargan como **PK/FK informativas** en Unity Catalog
+  (Catalog Explorer dibuja el diagrama); la integridad real la controla el Quality Gate.
+- **Integridad referencial**: todos los joins son `left`; si no hay match la clave pasa al miembro
+  `__UNKNOWN__` de la dimensión (códigos que no se pudieron traducir y vuelos sin clima).
   Así ningún vuelo se pierde y todo vuelo se une con todas sus dimensiones.
 - **Clima del vuelo**: el del aeropuerto de origen en la hora truncada de la salida programada
   (07:45 → 07:00). Precipitación y nieve de esa hora son las de la hora anterior: información previa a la salida.
-- **Categorías de clima** (por hora): precipitación none / light < 2,5 mm / moderate < 7,5 mm / heavy;
-  nieve none / light < 1,3 cm / moderate < 2,5 cm / heavy; viento light < 20 / moderate < 40 / strong km/h.
+- **Categorías de clima** (por hora): precipitación según la American Meteorological Society
+  (none / light < 2,5 mm / moderate < 7,6 mm / heavy); nieve none / light < 1,3 cm / moderate < 2,5 cm /
+  heavy; viento light < 20 / moderate < 40 / strong km/h (escala de Beaufort agrupada).
+- **Vuelos sin clima** (≈ 26 %, orígenes fuera del top 50): se conservan con `weather_key = __UNKNOWN__`
+  y categorías `unknown`; las consultas de clima los excluyen explícitamente.
 - **Medidas**: retrasos, tiempos de taxi y vuelo, minutos por causa de retraso, y los indicadores
   `is_arrival_delayed_15` / `is_departure_delayed_15` (1/0, NULL si no aplica: `AVG` da la tasa directo).
 - `dim_airport` es una dimensión de rol doble: se usa como origen y como destino.
@@ -105,13 +174,18 @@ Por defecto (widgets) se procesa solo enero de 2015 en `practica_vuelos_dev`, pa
   clima en el origen (supuesto de **pronóstico perfecto**: los datos son de reanálisis) e históricos.
 - **Históricos sin mirar al futuro**: tasa de demora y cantidad de vuelos de la aerolínea, del origen
   y de la ruta en los 30 días **anteriores**; la ventana termina el día previo al vuelo.
+  Simplificación declarada: un vuelo nocturno del día anterior que aterriza a la mañana entra en la
+  historia de un vuelo que sale antes de ese aterrizaje (son pocos y el efecto es mínimo).
 - **Nulos**: los históricos quedan NULL cuando no hay vuelos previos (ej. primeros días); la columna
-  `*_flights_hist` indica sobre cuántos vuelos se calcula cada tasa.
+  `*_flights_hist` indica sobre cuántos vuelos se calcula cada tasa. El modelo base los maneja sin imputar.
 - **Partición temporal**: train enero–agosto, validation septiembre–octubre, test noviembre–diciembre.
-- **Desbalance**: `gold.ml_split_summary` muestra la tasa de demorados por partición, para decidir
-  pesos de clase u otra estrategia al entrenar.
-- **Registro de filas**: `gold.ml_row_accounting` dice cuántos vuelos entran y cuántos se excluyen por
-  cancelados, desviados, sin retraso, código numérico y sin clima.
+- **Desbalance**: `gold.ml_split_summary` muestra la tasa de demorados por partición; el modelo base
+  usa pesos por clase (`class_weight='balanced'`).
+- **Registro de filas**: `gold.ml_row_accounting` explica, en cascada, cuántos vuelos entran y cuántos se
+  excluyen por cancelados, desviados, sin retraso de llegada, código no traducido, origen sin clima y
+  hora de clima faltante. El Quality Gate verifica que la cuenta cierre.
+- **Diccionario de datos**: `gold.ml_data_dictionary` (nombre, tipo, descripción, origen y momento de
+  disponibilidad de cada columna) y los mismos textos como comentarios de Unity Catalog.
 - Las columnas prohibidas (`LEAKY_COLUMNS` en `gold.py`) se verifican en el Quality Gate y en los tests.
 
 ## Calidad de datos
@@ -121,49 +195,96 @@ Job; si falla un **warning** solo queda registrado. Los resultados quedan en `si
 `gold.dq_results` por `batch_id`.
 
 - **Silver**: vuelos no vacíos, sin duplicados, con horario de salida y aerolínea conocida; clima sin
-  duplicados (critical). Cancelados sin retraso, 24 horas de clima por día, origen IATA, aeropuertos con coordenadas (warning).
-- **Gold**: `fact_flights` con las mismas filas que Silver; cero huérfanos contra las 5 dimensiones
-  (en Unity Catalog las PK/FK no se hacen cumplir); ML sin duplicados, sin columnas con fuga y con
-  objetivo no nulo (critical). Vuelos sin clima (warning).
+  duplicados (critical). Cancelados sin retraso, horas de clima completas por día (24, o 23 el día del
+  cambio de hora), origen IATA, traducción de códigos sin conflictos, aeropuertos con coordenadas (warning).
+- **Gold**: `fact_flights` con exactamente los mismos `flight_id` que Silver y sin duplicados; claves
+  únicas y no nulas en las 4 dimensiones; cero huérfanos contra las 5 dimensiones (en Unity Catalog
+  las PK/FK no se hacen cumplir); en ML: sin duplicados, sin columnas con fuga, objetivo igual al de
+  Silver y solo vuelos completados, partición según la fecha, tasas históricas entre 0 y 1 y registro
+  de filas que cierra (critical). Vuelos sin clima (warning).
 
 ## Re-ejecución segura (idempotencia)
 
 Toda escritura reemplaza solo lo que procesa: `replaceWhere` por mes (Bronze vuelos), por rango de
-fechas (Silver y Gold), por rango pedido (Bronze clima) o por lote (resultados de calidad). Correr
-dos veces el mismo rango deja exactamente los mismos datos. Las tablas chicas se reescriben completas.
-`bronze.ingestion_log` es la única que acumula, porque es un historial.
+fechas (Silver y Gold), por aeropuerto y rango (Bronze clima), por fuente (rechazos) o por lote
+(resultados de calidad). Correr dos veces el mismo rango deja exactamente los mismos datos. Las tablas
+chicas se reescriben completas. `bronze.ingestion_log` es la única que acumula, porque es un historial.
 
 ## Orquestación (Job de Lakeflow)
 
-El Job ejecuta los notebooks desde este repositorio (Git folder). Dependencias de cada tarea:
+El Job está definido como código en `resources/pipeline_job.yml` (Databricks Asset Bundle) y ejecuta
+los notebooks **directamente desde la rama `main` de este repositorio** (`git_source`): un cambio llega
+a la ejecución con un push a `main`, sin copiar nada al workspace.
 
-| Tarea | Depende de |
-|---|---|
-| `bronze/01a-bronze_reference`, `bronze/01b-bronze_flights`, `bronze/01c-bronze_holidays` | — (en paralelo) |
-| `bronze/02-bronze_weather` | 01a y 01b de Bronze (necesita vuelos y coordenadas) |
-| `silver/01a-silver_reference` | `bronze/01a` |
-| `silver/01b-silver_flights` | `bronze/01b` |
-| `silver/01c-silver_weather` | `bronze/02` |
-| `silver/01d-silver_holidays` | `bronze/01c` |
-| `silver/02-silver_quality_gate` | las 4 tareas de Silver |
-| `gold/01a-gold_dimensions`, `gold/01b-gold_ml_training` | `silver/02` (en paralelo) |
-| `gold/02-gold_fact_flights` | `gold/01a` |
-| `gold/03-gold_quality_gate` | `gold/02` y `gold/01b` |
+| Tarea | Depende de | Reintentos | Timeout |
+|---|---|---|---|
+| `bronze_reference`, `bronze_flights`, `bronze_holidays` | — (en paralelo) | 1 / 1 / 2 | 30 / 45 / 15 min |
+| `bronze_weather` | `bronze_reference` y `bronze_flights` | 2 (cada 2 min) | 60 min |
+| `silver_reference`, `silver_flights`, `silver_weather`, `silver_holidays` | su tarea de Bronze | 1 | 15–30 min |
+| `silver_quality_gate` | las 4 de Silver | **0** | 15 min |
+| `gold_dimensions`, `gold_ml_training` | `silver_quality_gate` (en paralelo) | 1 | 30 / 45 min |
+| `gold_fact_flights` | `gold_dimensions` | 1 | 30 min |
+| `gold_quality_gate` | `gold_fact_flights` y `gold_ml_training` | **0** | 15 min |
+| `gold_docs` | `gold_quality_gate` | 1 | 15 min |
 
-- Las ingestas independientes corren en paralelo; los Quality Gates no tienen reintentos (un dato malo no se arregla reintentando).
-- `notebooks/gold/04-gold_docs` **no** está en el Job: carga el diccionario de datos en Unity Catalog
-  y el permiso de lectura (`reader_principal` en `conf/base.yml`). Se corre a mano una vez.
-- **Repair run**: correr el Job con `force_fail = true`; falla `02-silver_quality_gate`. Reparar la
-  corrida con `force_fail = false`: solo se re-ejecutan el gate y las tareas de Gold.
+Decisiones y alternativas descartadas:
+- **División en tareas**: una por tabla y capa, para que las dependencias sigan la disponibilidad de
+  los datos, las ingestas independientes corran en paralelo y un repair run repita solo lo necesario.
+  Descartado: un único notebook (sin paralelismo ni reparación parcial) o una tarea por función
+  (demasiadas tareas para el beneficio).
+- **Tipo de tarea**: notebook (punto de entrada delgado sobre `src/`). Descartado: `spark_python_task`
+  con un wheel, que exige construir y publicar el paquete en cada cambio.
+- **Cómputo**: Serverless en modo *Standard*: arranca solo, se cobra por uso y no hay que dimensionar
+  un cluster para ~6 millones de filas. Descartado: un Job cluster clásico (hay que elegir tamaño y
+  espera varios minutos de arranque por corrida) y el modo *Performance optimized* (más caro, el Job no
+  tiene apuro).
+- **Reintentos y tiempos**: las tareas con APIs reintentan 2 veces cada 2 minutos (ventana para un
+  HTTP 429); las de transformación 1 vez; los **Quality Gates no reintentan**, porque un dato malo no se
+  arregla reintentando. Timeouts por tarea según su duración esperada y 2 horas para todo el Job.
+- **Controles que detienen la ejecución**: los dos Quality Gates (critical), el tope de costo de la API
+  de clima y la validación de parámetros.
+- **Tolerancia a fallos**: una sola corrida a la vez con cola, notificación por mail al usuario que
+  despliega ante una falla y aviso si la corrida pasa de 1 hora.
+- **Costos**: etiquetas `proyecto`, `entorno`, `materia` y `centro_de_costo` en el Job; el gasto se
+  consulta en `system.billing.usage` filtrando por `custom_tags`.
+- **Trigger**: programado mensual (día 1, 03:00) y **en pausa**, porque los datos de 2015 no cambian.
+  En producción se usaría un **file arrival trigger** sobre el volume `raw`: los archivos llegan de
+  forma irregular y así el Job arranca cuando hay datos y no por reloj.
+- **Repair run**: correr el Job con `force_fail = true`; falla `silver_quality_gate` y Gold queda como
+  *Upstream failed*. Reparar la corrida con `force_fail = false`: solo se re-ejecutan el gate y las
+  tareas de Gold, con el mismo `batch_id`.
 
 ## Cómo desplegar y ejecutar
 
-1. Crear el catálogo con los esquemas `bronze`, `silver` y `gold`, y un volume para los CSV.
-2. Subir `flights.csv` a `<raw_path>/flights/` y `airlines.csv` / `airports.csv` a `<raw_path>/reference/`.
-3. Conectar este repositorio como Git folder y crear el Job con los notebooks de `notebooks/` según el DAG de arriba.
-4. Correr el Job (o cada notebook a mano con los widgets).
-5. Correr una vez `notebooks/gold/04-gold_docs`.
+1. Crear la infraestructura de Azure (ver *Infraestructura*).
+2. Conectar este repositorio como Git folder en el workspace.
+3. Correr `notebooks/setup/00-setup_unity_catalog` con `catalog = practica_vuelos` (y después con
+   `practica_vuelos_dev`), completando `storage_root` y `storage_credential`.
+4. Subir `flights.csv` a `/Volumes/practica_vuelos/bronze/raw/flights/` y `airlines.csv` /
+   `airports.csv` a `.../raw/reference/`.
+5. Desplegar el Job:
+   ```bash
+   databricks bundle deploy -t dev        # o -t prod para el año completo
+   databricks bundle run -t dev pipeline_vuelos
+   ```
+   Sin la CLI: crear el Job desde la UI con *Edit as YAML* pegando `resources/pipeline_job.yml` y
+   reemplazando las variables `${var.*}` por sus valores.
 6. Ejecutar las consultas de `sql/gold_a/` en el editor SQL completando el parámetro `catalog`.
+7. (Opcional) Correr `notebooks/ml/01-ml_train_baseline` en un cluster con runtime de ML.
+
+**Si ya existían tablas de una versión anterior** (horas como `TIMESTAMP`, `flights_raw` sin
+particionar), hay que borrarlas antes de la primera corrida: `DROP SCHEMA <catálogo>.<capa> CASCADE`
+para `bronze` (excepto el volume `raw`: borrar solo sus tablas), `silver` y `gold`, y volver a crearlas
+con el setup.
+
+## Modelo base (opcional)
+
+`notebooks/ml/01-ml_train_baseline` entrena un `HistGradientBoostingClassifier` (scikit-learn) con la
+partición `train` y registra en MLflow (experimento `/Shared/practica_vuelos_delay_baseline`) los
+parámetros, el modelo y ROC-AUC / PR-AUC sobre `validation` y `test`, junto con la tasa de demorados
+(la PR-AUC de un modelo al azar). Maneja los nulos sin imputar y usa pesos por clase para el desbalance.
+`destination_airport` se omite (≈ 300 categorías, el modelo acepta hasta 255): la ruta queda
+representada por sus históricos. Requiere un cluster clásico con runtime de ML (Serverless no lo ofrece).
 
 ## Tests locales
 
@@ -172,16 +293,21 @@ pip install -r requirements.txt
 python -m pytest
 ```
 
-Los tests usan una SparkSession local con datos chicos armados a mano (no necesitan Databricks
-ni tablas). Requieren Java 17 o superior. En Windows, si Spark no arranca con un error de
-`UnixDomainSockets`, definir `JAVA_TOOL_OPTIONS=-Djdk.net.unixdomain.tmpdir=<carpeta con ruta corta>`.
+Los tests usan una SparkSession local con datos chicos armados a mano (no necesitan Databricks ni
+red). Cubren la lógica de transformación, el horario de verano, la traducción de códigos, los
+reintentos de las APIs, la validación de parámetros, la documentación y **las consultas de los dos
+Quality Gates** (contra vistas temporales que hacen de tablas). La sesión de los tests usa a propósito
+una zona horaria distinta de UTC, para comprobar que el pipeline no depende de ella.
+Requieren Java 17 o superior; en Windows, `conftest.py` configura solo la carpeta temporal que Java
+necesita para arrancar Spark.
 
 ## Limitaciones conocidas
 
 - El clima es **reanálisis ERA5** (grilla de ~25 km), una aproximación al clima del aeropuerto, no una medición de estación.
 - El modelo asume **pronóstico perfecto** del clima a la hora de salida.
-- Si se carga mes por mes, el "top 50" de aeropuertos con clima puede variar entre meses.
-- Los vuelos de octubre con códigos de aeropuerto numéricos quedan como `__UNKNOWN__` en Gold A y fuera de Gold B.
+- El 0,2 % de los vuelos de octubre cuyos códigos no se pudieron traducir quedan como `__UNKNOWN__` en
+  Gold A y fuera de Gold B. Si se carga solo octubre (sin otros meses), no hay con qué traducir.
+- Las salidas programadas en la hora que no existe al adelantar el reloj no tienen clima.
 
 ## Fuentes y atribución
 

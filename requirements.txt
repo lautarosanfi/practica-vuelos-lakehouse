@@ -1,7 +1,7 @@
-# Dependencias del pipeline (en Databricks Serverless ya vienen instaladas)
+# Dependencias del pipeline (en Databricks Serverless se declaran en el environment del Job)
 pyyaml>=6.0
 requests>=2.31
 
-# Solo para correr los tests en una máquina local
+# Solo para correr los tests en una máquina local (probado con pyspark 4.3)
 pytest>=8.0
-pyspark>=3.5
+pyspark>=3.5,<5

@@ -6,7 +6,10 @@ requires-python = ">=3.10"
 dependencies = ["pyyaml>=6.0", "requests>=2.31"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pyspark>=3.5"]
+# Tests locales. pyspark >= 3.5 por TIMESTAMP_NTZ y convert_timezone; probado con 4.3.
+dev = ["pytest>=8.0", "pyspark>=3.5,<5"]
+# Modelo base opcional (ya vienen en el runtime de ML de Databricks)
+ml = ["scikit-learn>=1.2", "pandas>=2.0", "mlflow>=2.9"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
