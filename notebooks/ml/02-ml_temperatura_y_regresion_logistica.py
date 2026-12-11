@@ -288,6 +288,53 @@ display(correlations)
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC ### 1.6 Temperatura de los vuelos demorados y puntuales (tabla de ML)
+# MAGIC Lo mismo visto desde `gold.ml_flight_delay_training`, con una muestra aleatoria del 10 %:
+# MAGIC - **Izquierda:** histogramas de la temperatura de los vuelos demorados y de los puntuales. Están
+# MAGIC   normalizados (área = 1), así se comparan las formas aunque haya muchos más vuelos puntuales.
+# MAGIC - **Derecha:** % de vuelos demorados por tramo de 5 °C. Se descartan los tramos con menos de 100 vuelos.
+
+# COMMAND ----------
+
+ml_temp = (
+    spark.table(f"{catalog}.gold.ml_flight_delay_training")
+    .select("temperature_c", "target_arrival_delayed_15")
+    .where(F.col("temperature_c").isNotNull())
+    .sample(fraction=0.1, seed=SEED)
+    .toPandas()
+)
+
+demorados = ml_temp.loc[ml_temp.target_arrival_delayed_15 == 1, "temperature_c"]
+puntuales = ml_temp.loc[ml_temp.target_arrival_delayed_15 == 0, "temperature_c"]
+
+fig, ax = plt.subplots(1, 2, figsize=(14, 5))
+
+# Histogramas superpuestos, normalizados para comparar formas
+ax[0].hist(puntuales, bins=50, density=True, alpha=0.5, color="#4c9f70", label=f"Puntual ({len(puntuales):,})")
+ax[0].hist(demorados, bins=50, density=True, alpha=0.5, color="#c0392b", label=f"Demorado 15+ min ({len(demorados):,})")
+ax[0].set_title("Distribución de la temperatura en el origen")
+ax[0].set_xlabel("Temperatura (°C)")
+ax[0].set_ylabel("Densidad")
+ax[0].legend()
+
+# % de demorados por tramo de 5 °C
+ml_temp["tramo"] = pd.cut(ml_temp.temperature_c, bins=range(-30, 50, 5))
+tasa = ml_temp.groupby("tramo", observed=True)["target_arrival_delayed_15"].agg(["mean", "count"])
+tasa = tasa[tasa["count"] >= 100]
+ax[1].bar(tasa.index.astype(str), tasa["mean"] * 100, color="#e67e22")
+ax[1].set_title("% de vuelos demorados por tramo de temperatura")
+ax[1].set_xlabel("Temperatura (°C)")
+ax[1].set_ylabel("Vuelos demorados 15+ min (%)")
+ax[1].tick_params(axis="x", rotation=45)
+
+plt.tight_layout()
+plt.show()
+
+display(tasa.rename(columns={"mean": "tasa_demora", "count": "vuelos"}).round(3).reset_index().astype({"tramo": str}))
+
+# COMMAND ----------
+
+# MAGIC %md
 # MAGIC ## 2. Regresión logística: ¿llega con 15 minutos o más de retraso?
 # MAGIC
 # MAGIC **Datos:** `gold.ml_flight_delay_training`, que ya tiene solo información conocida antes de la salida.
