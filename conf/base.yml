@@ -2,3 +2,8 @@ weather_api_url: "https://archive-api.open-meteo.com/v1/archive"
 weather_top_airports: 50
 weather_chunk_size: 10
 weather_hourly_vars: "temperature_2m,precipitation,snowfall,wind_speed_10m,wind_gusts_10m,cloud_cover"
+
+# Gold B (machine learning)
+ml_history_days: 30              # días previos usados para las tasas históricas de demora
+ml_train_end: "2015-08-31"       # train: enero a agosto
+ml_validation_end: "2015-10-31"  # validation: septiembre y octubre; test: noviembre y diciembre
