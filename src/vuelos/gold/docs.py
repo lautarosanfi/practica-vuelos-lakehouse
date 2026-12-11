@@ -13,6 +13,7 @@ Carga, en este orden:
 Es la última tarea del Job: todo es idempotente (re-ejecutarlo deja lo mismo) y barato.
 """
 
+
 TABLE_COMMENTS = {
     "fact_flights": "Hechos de vuelos: un vuelo programado por fila (incluye cancelados y desviados). "
                     "Grano: flight_id.",
@@ -30,6 +31,7 @@ TABLE_COMMENTS = {
     "ml_data_dictionary": "Diccionario de datos de ml_flight_delay_training: tipo, descripción, origen "
                           "y momento de disponibilidad de cada columna.",
 }
+
 
 # Columnas del modelo estrella: solo descripción
 STAR_SCHEMA_COLUMNS = {
@@ -110,9 +112,14 @@ STAR_SCHEMA_COLUMNS = {
     },
 }
 
+
 # Columnas de la tabla de ML: (descripción, origen, momento en que se conoce)
 WEATHER_AVAILABILITY = "antes del vuelo (supuesto de pronóstico perfecto)"
+
+
 HISTORY_AVAILABILITY = "antes del vuelo (la ventana termina el día anterior)"
+
+
 ML_COLUMNS = {
     "flight_id": ("Clave del vuelo. Identificador, no es predictora.", "silver.flights", "antes del vuelo"),
     "flight_date": ("Fecha del vuelo. Sirve para la partición; no es predictora.", "flights.csv (YEAR, MONTH, DAY)",
@@ -164,6 +171,8 @@ PRIMARY_KEYS = {
     "fact_flights": "flight_id",
     "ml_flight_delay_training": "flight_id",
 }
+
+
 # (columna de fact_flights, dimensión, columna de la dimensión)
 FOREIGN_KEYS = [
     ("date_key", "dim_date", "date_key"),
@@ -269,7 +278,7 @@ def grant_read_access(spark, catalog, principal):
     print(f"Permiso de lectura sobre {catalog}.gold otorgado a {principal}")
 
 
-def run_docs(spark, params):
+def run(spark, params):
     """Carga comentarios, claves, el diccionario de ML y, si está configurado, el permiso de lectura."""
     catalog = params["catalog"]
 

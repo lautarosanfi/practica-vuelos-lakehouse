@@ -14,7 +14,7 @@ from collections import namedtuple
 
 from pyspark.sql import functions as F
 
-from vuelos.tables import drop_if_incompatible
+from vuelos.common.tables import drop_if_incompatible
 
 RESULTS_SCHEMA = (
     "batch_id STRING, check_name STRING, table_name STRING, severity STRING, "

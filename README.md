@@ -31,27 +31,55 @@ volume externo de solo lectura (`practica_vuelos.bronze.raw`) que leen los dos e
 ## Estructura del repositorio
 
 ```
-databricks.yml         Databricks Asset Bundle: variables y entornos (dev / prod)
-resources/
-  pipeline_job.yml       el Job de Lakeflow como código (tareas, dependencias, reintentos, trigger...)
-conf/base.yml          configuración estable (URLs, variables de clima, cortes del modelo)
-src/vuelos/            lógica del pipeline (módulos Python importables)
-  config.py              parámetros: conf/base.yml + widgets / parámetros del Job, validados
-  bronze.py              ingesta cruda, trazabilidad, log de ingesta, rechazos y APIs con reintentos
-  silver.py              tipado, claves, traducción de códigos, clima con horario de verano + Quality Gate
-  gold.py                modelo estrella, tabla de ML, registro de filas + Quality Gate
-  gold_docs.py           diccionario de datos, claves PK/FK informativas y permisos en Unity Catalog
-  quality.py             motor común de controles de calidad (critical / warning)
-  setup_uc.py            External Location, catálogo, esquemas y volume (una vez por entorno)
-  ml_baseline.py         modelo base opcional con MLflow
-notebooks/             puntos de entrada delgados del Job: una celda que explica la tarea y otra
-                       que llama a una función de src/ (sin lógica en celdas)
-  setup/                 setup de Unity Catalog (fuera del Job)
-  bronze/ silver/ gold/  tareas del Job
-  ml/                    modelo base (fuera del Job: necesita runtime de ML)
-sql/gold_a/            las consultas analíticas sobre el modelo estrella
-tests/                 tests automáticos (pytest + Spark local, sin Databricks)
+databricks.yml               Databricks Asset Bundle: variables y entornos (dev / prod)
+resources/pipeline_job.yml   el Job de Lakeflow como código (tareas, dependencias, reintentos, trigger...)
+conf/base.yml                configuración estable (URLs, variables de clima, cortes del modelo)
+
+src/vuelos/                  lógica del pipeline: un paquete por capa, un módulo por tema
+├── config.py                  parámetros: conf/base.yml + widgets / parámetros del Job, validados
+├── common/                    piezas que usan varias capas
+│   ├── audit.py                 columnas de trazabilidad, ingestion_log y rechazos
+│   ├── http.py                  llamadas a las APIs con reintentos
+│   ├── quality.py               motor de controles de calidad (critical / warning)
+│   └── tables.py                migración automática de tablas de una versión anterior
+├── setup/
+│   └── unity_catalog.py         External Location, catálogo, esquemas y volume (una vez por entorno)
+├── bronze/                    copia fiel de las fuentes
+│   ├── csv_reader.py            CSV como texto + filas mal formadas
+│   ├── reference.py             aerolíneas y aeropuertos     -> airlines_raw, airports_raw
+│   ├── flights.py               vuelos                       -> flights_raw
+│   ├── weather.py               clima de Open-Meteo          -> weather_raw
+│   └── holidays.py              feriados de Nager.Date       -> holidays_raw
+├── silver/                    datos tipados, limpios y con claves
+│   ├── parsing.py               conversiones seguras (números, horas hhmm, códigos IATA)
+│   ├── reference.py             aerolíneas y aeropuertos     -> airlines, airports
+│   ├── airport_codes.py         códigos numéricos de octubre -> airport_code_map
+│   ├── flights.py               vuelos                       -> flights
+│   ├── weather.py               clima con horario de verano  -> weather_hourly
+│   ├── holidays.py              feriados federales           -> holidays
+│   └── quality_gate.py          controles de Silver          -> dq_results
+├── gold/                      productos finales
+│   ├── common.py                claves, umbral de demora y escritura compartidos
+│   ├── dimensions.py            dim_airline, dim_airport, dim_date, dim_weather
+│   ├── fact_flights.py          fact_flights
+│   ├── ml_training.py           ml_flight_delay_training, ml_row_accounting, ml_split_summary
+│   ├── quality_gate.py          controles de Gold            -> dq_results
+│   └── docs.py                  comentarios, PK/FK, diccionario de ML y permisos en Unity Catalog
+└── ml/
+    └── baseline.py              modelo base opcional con MLflow
+
+notebooks/                   puntos de entrada delgados: una celda que explica la tarea y otra que
+                             llama a run(spark, params) del módulo con el mismo nombre
+├── setup/                     setup de Unity Catalog (fuera del Job)
+├── bronze/ silver/ gold/      tareas del Job
+└── ml/                        modelo base (fuera del Job: necesita runtime de ML)
+sql/gold_a/                  las consultas analíticas sobre el modelo estrella
+tests/                       tests automáticos (pytest + Spark local, sin Databricks)
 ```
+
+Cada tarea del Job corresponde a un módulo: el notebook `notebooks/silver/01b-silver_flights` llama a
+`silver/flights.py`, que expone `run(spark, params)`. Las transformaciones están en funciones aparte
+(`transform_*`, `build_*`) que reciben y devuelven DataFrames, así se prueban sin tablas.
 
 ## Parámetros
 
@@ -192,7 +220,7 @@ lakehouse/
   hora de clima faltante. El Quality Gate verifica que la cuenta cierre.
 - **Diccionario de datos**: `gold.ml_data_dictionary` (nombre, tipo, descripción, origen y momento de
   disponibilidad de cada columna) y los mismos textos como comentarios de Unity Catalog.
-- Las columnas prohibidas (`LEAKY_COLUMNS` en `gold.py`) se verifican en el Quality Gate y en los tests.
+- Las columnas prohibidas (`LEAKY_COLUMNS` en `gold/ml_training.py`) se verifican en el Quality Gate y en los tests.
 
 ## Calidad de datos
 
@@ -289,7 +317,7 @@ Decisiones y alternativas descartadas:
 
 **Si ya existían tablas de una versión anterior** (horas como `TIMESTAMP`, `flights_raw` sin
 particionar, `dq_results` sin `table_name`), no hay que hacer nada a mano: antes de cada escritura
-el pipeline compara la tabla existente con lo que va a escribir (`src/vuelos/tables.py`) y, si la
+el pipeline compara la tabla existente con lo que va a escribir (`src/vuelos/common/tables.py`) y, si la
 estructura cambió, la borra y la vuelve a crear, dejando un aviso `MIGRACIÓN` en la salida de la
 tarea. Las tablas que no cambiaron (ej. `bronze.weather_raw`, así no se vuelve a llamar a la API) se
 conservan. Después de una migración hay que correr el rango completo (todo 2015) para recuperar los

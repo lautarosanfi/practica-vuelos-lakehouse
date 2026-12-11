@@ -15,14 +15,25 @@ Serverless no lo ofrece, por eso no forma parte del Job.
 
 from pyspark.sql import functions as F
 
+
 TARGET = "target_arrival_delayed_15"
+
+
 # Identificadores y partición: no son predictoras
 NOT_FEATURES = ["flight_id", "flight_date", "split", TARGET]
+
+
 # destination_airport tiene ~300 valores y el modelo acepta hasta 255 categorías por
 # variable; la ruta queda representada por route_delay_rate_hist / route_flights_hist.
 DROPPED_FEATURES = ["destination_airport"]
+
+
 CATEGORICAL_FEATURES = ["airline_code", "origin_airport"]
+
+
 EXPERIMENT_NAME = "/Shared/practica_vuelos_delay_baseline"
+
+
 RANDOM_SEED = 42
 
 
@@ -54,7 +65,7 @@ def split_as_pandas(ml_table, split, features, max_rows=None):
     return pdf
 
 
-def run_baseline(spark, params):
+def run(spark, params):
     """Entrena el modelo base y registra parámetros, métricas y modelo en MLflow."""
     import mlflow
     import mlflow.sklearn

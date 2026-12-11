@@ -23,9 +23,15 @@ Estructura resultante en el contenedor:
 
 import re
 
+
 LAYERS = ["bronze", "silver", "gold"]
+
+
 STORAGE_ROOT_PATTERN = re.compile(r"^abfss://[a-z0-9\-]+@[a-z0-9]+\.dfs\.core\.windows\.net$")
+
+
 NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-]*$")
+
 
 SETUP_WIDGETS = {
     "storage_root": "",  # ej. abfss://lakehouse@stpracticavuelos.dfs.core.windows.net
@@ -79,7 +85,7 @@ def setup_statements(catalog, raw_path, storage_root, storage_credential, extern
     return statements
 
 
-def run_setup(spark, params, dbutils):
+def run(spark, params, dbutils):
     """Ejecuta el setup del catálogo indicado en `params['catalog']`."""
     setup = get_setup_params(dbutils)
     statements = setup_statements(

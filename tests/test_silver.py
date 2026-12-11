@@ -8,7 +8,7 @@ import pytest
 from pyspark.sql import functions as F
 
 from conftest import LOCAL_CATALOG, as_local_queries, as_text, bronze_flight, save_local_table, weather_payload
-from vuelos import quality, silver
+from vuelos import common, silver
 
 
 def bronze_weather(spark, *payloads):
@@ -26,7 +26,7 @@ def test_hhmm_to_minutes(spark):
         [("5",), ("1430",), ("2400",), (" 0705 ",), ("1275",), ("2430",), ("abc",), ("",), (None,)], "hhmm STRING"
     )
 
-    result = [row.minutes for row in values.select(silver.hhmm_to_minutes("hhmm").alias("minutes")).collect()]
+    result = [row.minutes for row in values.select(silver.parsing.hhmm_to_minutes("hhmm").alias("minutes")).collect()]
 
     # '1275' (75 minutos) y '2430' (después de las 24:00) no son horas válidas
     assert result == [5, 870, 1440, 425, None, None, None, None, None]
@@ -35,7 +35,7 @@ def test_hhmm_to_minutes(spark):
 def test_to_int_returns_null_instead_of_failing_in_ansi_mode(spark):
     values = spark.createDataFrame([("12",), ("-3",), ("no es número",)], "value STRING")
 
-    result = [row.number for row in values.select(silver.to_int("value").alias("number")).collect()]
+    result = [row.number for row in values.select(silver.parsing.to_int("value").alias("number")).collect()]
 
     assert result == [12, -3, None]
 
@@ -47,7 +47,7 @@ def test_to_int_returns_null_instead_of_failing_in_ansi_mode(spark):
 def test_departure_at_2400_falls_on_the_next_day(make_bronze_flights):
     bronze_flights = make_bronze_flights([bronze_flight(SCHEDULED_DEPARTURE="2400")])
 
-    flights = silver.transform_flights(bronze_flights)
+    flights = silver.flights.transform_flights(bronze_flights)
     flight = flights.select("flight_date", as_text("scheduled_departure_local").alias("departure")).first()
 
     assert flight.flight_date == datetime.date(2015, 1, 1)
@@ -62,7 +62,7 @@ def test_numeric_airport_codes_are_flagged_not_removed(make_bronze_flights):
         bronze_flight(FLIGHT_NUMBER="2", ORIGIN_AIRPORT="10397"),
     ])
 
-    flights = {row.flight_number: row for row in silver.transform_flights(bronze_flights).collect()}
+    flights = {row.flight_number: row for row in silver.flights.transform_flights(bronze_flights).collect()}
 
     assert len(flights) == 2
     assert flights[1].origin_is_iata is True
@@ -73,7 +73,7 @@ def test_duplicates_are_kept_so_the_quality_gate_can_catch_them(make_bronze_flig
     cancelled = bronze_flight(FLIGHT_NUMBER="7", CANCELLED="1", ARRIVAL_DELAY=None, CANCELLATION_REASON="B")
     bronze_flights = make_bronze_flights([cancelled, cancelled])  # el mismo vuelo dos veces
 
-    flights = silver.transform_flights(bronze_flights).collect()
+    flights = silver.flights.transform_flights(bronze_flights).collect()
 
     assert len(flights) == 2 and flights[0].flight_id == flights[1].flight_id
     assert flights[0].is_cancelled is True
@@ -89,7 +89,7 @@ def test_flight_id_identifies_each_flight(make_bronze_flights):
         bronze_flight(FLIGHT_NUMBER="1", ARRIVAL_DELAY="45"),  # mismo vuelo, solo cambia la operación real
     ])
 
-    ids = [row.flight_id for row in silver.transform_flights(bronze_flights).collect()]
+    ids = [row.flight_id for row in silver.flights.transform_flights(bronze_flights).collect()]
 
     assert len(set(ids[:3])) == 3  # vuelos distintos -> ids distintos
     assert ids[3] == ids[0]  # el id no depende de lo que pasó en el vuelo
@@ -115,10 +115,10 @@ def test_numeric_codes_are_translated_using_other_months(make_bronze_flights):
         schedule(MONTH="10", FLIGHT_NUMBER="1", ORIGIN_AIRPORT="12478", DESTINATION_AIRPORT="10397",
                  SCHEDULED_DEPARTURE="1500"),
     ])
-    flights = silver.transform_flights(bronze_flights)
+    flights = silver.flights.transform_flights(bronze_flights)
 
-    code_map = silver.build_airport_code_map(flights, min_share=0.8)
-    translated = silver.apply_airport_code_map(flights, code_map).filter(F.month("flight_date") == 10)
+    code_map = silver.airport_codes.build_airport_code_map(flights, min_share=0.8)
+    translated = silver.airport_codes.apply_airport_code_map(flights, code_map).filter(F.month("flight_date") == 10)
 
     assert {(row.numeric_code, row.iata_code) for row in code_map.collect()} == {("10397", "ATL"), ("12478", "JFK")}
     first = translated.orderBy("scheduled_departure_min").first()
@@ -138,7 +138,7 @@ def test_ambiguous_codes_are_not_translated(make_bronze_flights):
         schedule(MONTH="10", FLIGHT_NUMBER="5", ORIGIN_AIRPORT="10001", DESTINATION_AIRPORT="12478"),
     ])
 
-    code_map = silver.build_airport_code_map(silver.transform_flights(bronze_flights), min_share=0.8)
+    code_map = silver.airport_codes.build_airport_code_map(silver.flights.transform_flights(bronze_flights), min_share=0.8)
 
     codes = {row.numeric_code: row.iata_code for row in code_map.collect()}
     assert "10001" not in codes  # 50 % ATL y 50 % BOS: no alcanza el 80 %
@@ -153,7 +153,7 @@ def test_weather_json_becomes_one_row_per_hour(spark):
     payload = weather_payload(["2015-01-01T00:00", "2015-01-01T01:00"], precipitation=[0.0, 0.4])
 
     hours = (
-        silver.transform_weather(bronze_weather(spark, ("ATL", payload)))
+        silver.weather.transform_weather(bronze_weather(spark, ("ATL", payload)))
         .withColumn("observed_at_text", as_text("observed_at_local"))
         .orderBy("observed_at_local")
         .collect()
@@ -170,7 +170,7 @@ def test_summer_hours_are_moved_to_daylight_saving_time(spark):
     payload = weather_payload(["2015-07-01T07:00"])
 
     hour = (
-        silver.transform_weather(bronze_weather(spark, ("ATL", payload)))
+        silver.weather.transform_weather(bronze_weather(spark, ("ATL", payload)))
         .select(as_text("observed_at_utc").alias("utc"), as_text("observed_at_local").alias("local"))
         .first()
     )
@@ -186,7 +186,7 @@ def test_daylight_saving_changes(spark):
         temperature_2m=[1.0, 2.0, 3.0, 4.0],
     )
 
-    weather = silver.transform_weather(bronze_weather(spark, ("ATL", spring), ("ATL", autumn)))
+    weather = silver.weather.transform_weather(bronze_weather(spark, ("ATL", spring), ("ATL", autumn)))
     local = {
         row.local: row.temperature_c
         for row in weather.select(as_text("observed_at_local").alias("local"), "temperature_c").collect()
@@ -214,7 +214,7 @@ def test_only_federal_holidays_are_kept(spark):
     ]
     bronze_holidays = spark.createDataFrame([("2015", json.dumps(payload))], "year STRING, payload_json STRING")
 
-    holidays = silver.transform_holidays(bronze_holidays).collect()
+    holidays = silver.holidays.transform_holidays(bronze_holidays).collect()
 
     assert [row.holiday_name for row in holidays] == ["New Year's Day"]
     assert holidays[0].holiday_date == datetime.date(2015, 1, 1)
@@ -227,11 +227,11 @@ def test_only_federal_holidays_are_kept(spark):
 @pytest.fixture
 def silver_tables(spark, make_bronze_flights):
     """Tablas locales silver.* chicas y correctas, para correr las consultas del Quality Gate."""
-    flights = silver.transform_flights(make_bronze_flights([
+    flights = silver.flights.transform_flights(make_bronze_flights([
         bronze_flight(FLIGHT_NUMBER="1"),
         bronze_flight(FLIGHT_NUMBER="2", ORIGIN_AIRPORT="10397"),
     ]))
-    save_local_table(silver.apply_airport_code_map(flights, silver.build_airport_code_map(flights, 0.8)),
+    save_local_table(silver.airport_codes.apply_airport_code_map(flights, silver.airport_codes.build_airport_code_map(flights, 0.8)),
                      "silver.flights")
     save_local_table(spark.createDataFrame([("AA", "American")], "airline_code STRING, airline_name STRING"),
                      "silver.airlines")
@@ -241,17 +241,17 @@ def silver_tables(spark, make_bronze_flights):
     # 2015-03-08 completo: 24 horas en GMT-5 fijo -> 23 horas locales (día del cambio de hora)
     day = weather_payload([f"2015-03-08T{hour:02d}:00" for hour in range(24)])
     previous_day = weather_payload([f"2015-03-07T{hour:02d}:00" for hour in range(24)])
-    save_local_table(silver.transform_weather(bronze_weather(spark, ("ATL", day), ("ATL", previous_day))),
+    save_local_table(silver.weather.transform_weather(bronze_weather(spark, ("ATL", day), ("ATL", previous_day))),
                      "silver.weather_hourly")
 
 
 def test_silver_quality_checks_run_and_pass_on_clean_data(spark, silver_tables):
-    checks = as_local_queries(silver.build_quality_checks(LOCAL_CATALOG, "2015-01-01", "2015-03-08"))
+    checks = as_local_queries(silver.quality_gate.build_quality_checks(LOCAL_CATALOG, "2015-01-01", "2015-03-08"))
 
-    evaluated = quality.evaluate_checks(spark, checks, "test")
+    evaluated = common.quality.evaluate_checks(spark, checks, "test")
     results = {result.check_name: (result.failed_rows, result.severity) for result in evaluated}
 
-    assert quality.failed_critical_checks(evaluated) == []
+    assert common.quality.failed_critical_checks(evaluated) == []
     assert results["clima_horas_completas_por_dia"][0] == 0  # el día de 23 horas es correcto
     assert results["vuelos_origen_iata_valido"] == (1, "warning")  # el código numérico sin traducir
     assert results["clima_todos_los_aeropuertos"] == (49, "warning")  # solo ATL de los 50 esperados
@@ -261,9 +261,9 @@ def test_silver_quality_checks_run_and_pass_on_clean_data(spark, silver_tables):
 def test_silver_quality_gate_stops_without_weather_or_with_bad_distances(spark, silver_tables, make_bronze_flights):
     # El clima quedó vacío (ej. falló la API) y un vuelo trae distancia 0
     save_local_table(spark.table("silver__weather_hourly").limit(0), "silver.weather_hourly")
-    save_local_table(silver.transform_flights(make_bronze_flights([bronze_flight(DISTANCE="0")])), "silver.flights")
-    checks = as_local_queries(silver.build_quality_checks(LOCAL_CATALOG, "2015-01-01", "2015-03-08"))
+    save_local_table(silver.flights.transform_flights(make_bronze_flights([bronze_flight(DISTANCE="0")])), "silver.flights")
+    checks = as_local_queries(silver.quality_gate.build_quality_checks(LOCAL_CATALOG, "2015-01-01", "2015-03-08"))
 
-    failed = quality.failed_critical_checks(quality.evaluate_checks(spark, checks, "test"))
+    failed = common.quality.failed_critical_checks(common.quality.evaluate_checks(spark, checks, "test"))
 
     assert set(failed) == {"clima_no_vacio", "vuelos_distancia_positiva"}

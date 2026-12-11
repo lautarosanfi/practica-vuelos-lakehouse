@@ -7,7 +7,7 @@ import pytest
 from pyspark.sql import functions as F
 
 from conftest import LOCAL_CATALOG, as_local_queries, bronze_flight, local_view_name, save_local_table
-from vuelos import gold, quality, silver
+from vuelos import common, gold, silver
 
 ML_PARAMS = {"ml_history_days": 30, "ml_train_end": "2015-08-31", "ml_validation_end": "2015-10-31"}
 
@@ -44,7 +44,7 @@ def silver_weather(spark):
 # ---------------------------------------------------------------------------
 
 def test_dim_date_has_one_row_per_day_and_marks_holidays(spark, silver_holidays):
-    dim_date = gold.build_dim_date(spark, silver_holidays, "2015-01-01", "2015-01-04")
+    dim_date = gold.dimensions.build_dim_date(spark, silver_holidays, "2015-01-01", "2015-01-04")
     days = {row.flight_date.day: row for row in dim_date.collect()}
 
     assert len(days) == 4
@@ -62,25 +62,25 @@ def test_dim_airport_includes_unknown_member(spark):
         "latitude DOUBLE, longitude DOUBLE, has_coordinates BOOLEAN",
     )
 
-    codes = {row.airport_code for row in gold.build_dim_airport(silver_airports).collect()}
+    codes = {row.airport_code for row in gold.dimensions.build_dim_airport(silver_airports).collect()}
 
-    assert codes == {"ATL", gold.UNKNOWN_KEY}
+    assert codes == {"ATL", gold.common.UNKNOWN_KEY}
 
 
 def test_dim_weather_categories_and_unknown_member(silver_weather):
-    rows = {row.weather_key: row for row in gold.build_dim_weather(silver_weather).collect()}
+    rows = {row.weather_key: row for row in gold.dimensions.build_dim_weather(silver_weather).collect()}
 
     atl = rows["ATL|20150101070000"]
     assert atl.precipitation_category == "moderate"
     assert atl.snowfall_category == "none"
     assert atl.wind_category == "strong"
-    assert rows[gold.UNKNOWN_KEY].wind_category == "unknown"
+    assert rows[gold.common.UNKNOWN_KEY].wind_category == "unknown"
 
 
 def test_precipitation_categories_follow_the_ams_scale(spark):
     values = spark.createDataFrame([(0.0,), (2.4,), (2.5,), (7.5,), (7.6,), (None,)], "mm DOUBLE")
 
-    categories = [row.category for row in values.select(gold.precipitation_category("mm").alias("category")).collect()]
+    categories = [row.category for row in values.select(gold.dimensions.precipitation_category("mm").alias("category")).collect()]
 
     assert categories == ["none", "light", "moderate", "moderate", "heavy", "unknown"]
 
@@ -100,17 +100,17 @@ def test_fact_flights_keeps_every_flight_and_uses_unknown_keys(
         # Cancelado -> el indicador de demora queda NULL
         bronze_flight(FLIGHT_NUMBER="3", CANCELLED="1", ARRIVAL_DELAY=None),
     ])
-    silver_flights = silver.transform_flights(bronze_flights)
-    dim_airport = spark.createDataFrame([("ATL",), ("JFK",), (gold.UNKNOWN_KEY,)], "airport_code STRING")
-    dim_weather = gold.build_dim_weather(silver_weather)
+    silver_flights = silver.flights.transform_flights(bronze_flights)
+    dim_airport = spark.createDataFrame([("ATL",), ("JFK",), (gold.common.UNKNOWN_KEY,)], "airport_code STRING")
+    dim_weather = gold.dimensions.build_dim_weather(silver_weather)
 
-    fact = {row.flight_number: row for row in gold.build_fact_flights(silver_flights, dim_airport, dim_weather).collect()}
+    fact = {row.flight_number: row for row in gold.fact_flights.build_fact_flights(silver_flights, dim_airport, dim_weather).collect()}
 
     assert len(fact) == 3  # ningún vuelo se pierde
     assert fact[1].weather_key == "ATL|20150101070000"
     assert fact[1].is_arrival_delayed_15 == 1
-    assert fact[2].origin_airport_key == gold.UNKNOWN_KEY
-    assert fact[2].weather_key == gold.UNKNOWN_KEY
+    assert fact[2].origin_airport_key == gold.common.UNKNOWN_KEY
+    assert fact[2].weather_key == gold.common.UNKNOWN_KEY
     assert fact[3].is_arrival_delayed_15 is None
 
 
@@ -129,7 +129,7 @@ def test_history_only_uses_previous_days(spark):
         "airline_code STRING, flight_date DATE, target_arrival_delayed_15 INT",
     )
 
-    result = gold.add_history_features(flights, ["airline_code"], "airline", history_days=30)
+    result = gold.ml_training.add_history_features(flights, ["airline_code"], "airline", history_days=30)
     by_day = {row.flight_date.day: row for row in result.collect()}
 
     assert by_day[1].airline_delay_rate_hist is None  # sin días previos: no hay historia
@@ -146,7 +146,7 @@ def test_history_window_ends_exactly_history_days_before(spark):
     )
 
     by_day = {row.flight_date: row for row in
-              gold.add_history_features(flights, ["airline_code"], "airline", history_days=30).collect()}
+              gold.ml_training.add_history_features(flights, ["airline_code"], "airline", history_days=30).collect()}
 
     assert by_day[datetime.date(2015, 1, 31)].airline_flights_hist == 1  # 1/1 está a 30 días: entra
     assert by_day[datetime.date(2015, 2, 1)].airline_flights_hist == 1  # 1/1 está a 31 días: ya no
@@ -154,7 +154,7 @@ def test_history_window_ends_exactly_history_days_before(spark):
 
 @pytest.fixture
 def ml_flights(make_bronze_flights):
-    return silver.transform_flights(make_bronze_flights([
+    return silver.flights.transform_flights(make_bronze_flights([
         bronze_flight(FLIGHT_NUMBER="1", ARRIVAL_DELAY="30"),  # entra (demorado)
         bronze_flight(FLIGHT_NUMBER="2", DAY="2", ARRIVAL_DELAY="5"),  # entra (a tiempo)
         bronze_flight(FLIGHT_NUMBER="3", CANCELLED="1", ARRIVAL_DELAY=None),  # cancelado: no entra
@@ -168,10 +168,10 @@ def ml_flights(make_bronze_flights):
 def test_ml_table_has_no_leaky_columns_and_only_completed_flights_with_weather(
     ml_flights, silver_weather, silver_holidays
 ):
-    ml_training = gold.build_ml_training(ml_flights, silver_weather, silver_holidays, ML_PARAMS)
+    ml_training = gold.ml_training.build_ml_training(ml_flights, silver_weather, silver_holidays, ML_PARAMS)
     rows = {row.flight_date.day: row for row in ml_training.collect()}
 
-    assert set(gold.LEAKY_COLUMNS).isdisjoint(ml_training.columns)
+    assert set(gold.ml_training.LEAKY_COLUMNS).isdisjoint(ml_training.columns)
     assert len(rows) == 2
     assert rows[1].target_arrival_delayed_15 == 1 and rows[1].is_holiday is True
     assert rows[2].target_arrival_delayed_15 == 0
@@ -179,11 +179,11 @@ def test_ml_table_has_no_leaky_columns_and_only_completed_flights_with_weather(
 
 
 def test_row_accounting_explains_every_excluded_flight(spark, ml_flights, silver_weather, silver_holidays):
-    final_rows = gold.build_ml_training(ml_flights, silver_weather, silver_holidays, ML_PARAMS).count()
+    final_rows = gold.ml_training.build_ml_training(ml_flights, silver_weather, silver_holidays, ML_PARAMS).count()
 
-    counts = gold.count_ml_exclusions(ml_flights, silver_weather.select("airport_code"))
+    counts = gold.ml_training.count_ml_exclusions(ml_flights, silver_weather.select("airport_code"))
     steps = {row.step_order: row.row_count for row in
-             gold.build_row_accounting(spark, counts, final_rows, "test", "2015-01-01", "2015-01-02").collect()}
+             gold.ml_training.build_row_accounting(spark, counts, final_rows, "test", "2015-01-01", "2015-01-02").collect()}
 
     assert steps[1] == 7 and steps[8] == 2
     assert [steps[order] for order in range(2, 8)] == [1, 1, 0, 1, 1, 1]
@@ -196,7 +196,7 @@ def test_split_is_temporal(spark):
         "flight_date DATE",
     )
 
-    splits = [row.split for row in dates.select(gold.data_split("2015-08-31", "2015-10-31").alias("split")).collect()]
+    splits = [row.split for row in dates.select(gold.ml_training.data_split("2015-08-31", "2015-10-31").alias("split")).collect()]
 
     assert splits == ["train", "validation", "test"]
 
@@ -215,34 +215,34 @@ def gold_tables(spark, ml_flights, silver_weather, silver_holidays):
         "airport_code STRING, airport_name STRING, city STRING, state STRING, "
         "latitude DOUBLE, longitude DOUBLE, has_coordinates BOOLEAN",
     )
-    dim_airport = gold.build_dim_airport(airports)
-    dim_weather = gold.build_dim_weather(silver_weather)
-    ml_training = gold.build_ml_training(ml_flights, silver_weather, silver_holidays, ML_PARAMS)
-    counts = gold.count_ml_exclusions(ml_flights, silver_weather.select("airport_code"))
+    dim_airport = gold.dimensions.build_dim_airport(airports)
+    dim_weather = gold.dimensions.build_dim_weather(silver_weather)
+    ml_training = gold.ml_training.build_ml_training(ml_flights, silver_weather, silver_holidays, ML_PARAMS)
+    counts = gold.ml_training.count_ml_exclusions(ml_flights, silver_weather.select("airport_code"))
 
     save_local_table(ml_flights, "silver.flights")
-    save_local_table(gold.build_dim_date(spark, silver_holidays, start_date, end_date), "gold.dim_date")
+    save_local_table(gold.dimensions.build_dim_date(spark, silver_holidays, start_date, end_date), "gold.dim_date")
     save_local_table(spark.createDataFrame([("AA", "American"), ("UA", "United")],
                                            "airline_code STRING, airline_name STRING"), "gold.dim_airline")
     save_local_table(dim_airport, "gold.dim_airport")
     save_local_table(dim_weather, "gold.dim_weather")
-    save_local_table(gold.build_fact_flights(ml_flights, dim_airport, dim_weather), "gold.fact_flights")
+    save_local_table(gold.fact_flights.build_fact_flights(ml_flights, dim_airport, dim_weather), "gold.fact_flights")
     save_local_table(ml_training, "gold.ml_flight_delay_training")
-    save_local_table(gold.build_row_accounting(spark, counts, ml_training.count(), "test", start_date, end_date),
+    save_local_table(gold.ml_training.build_row_accounting(spark, counts, ml_training.count(), "test", start_date, end_date),
                      "gold.ml_row_accounting")
     return start_date, end_date
 
 
 def gold_checks(start_date, end_date):
     """Controles de Gold, sin el que lee information_schema (no existe en Spark local)."""
-    checks = gold.build_gold_quality_checks(LOCAL_CATALOG, start_date, end_date, "2015-08-31", "2015-10-31")
+    checks = gold.quality_gate.build_gold_quality_checks(LOCAL_CATALOG, start_date, end_date, "2015-08-31", "2015-10-31")
     return as_local_queries([check for check in checks if check["name"] != "ml_sin_columnas_con_fuga"])
 
 
 def test_gold_quality_checks_pass_on_data_built_by_the_pipeline(spark, gold_tables):
-    results = quality.evaluate_checks(spark, gold_checks(*gold_tables), "test")
+    results = common.quality.evaluate_checks(spark, gold_checks(*gold_tables), "test")
 
-    assert quality.failed_critical_checks(results) == []
+    assert common.quality.failed_critical_checks(results) == []
     assert len(results) == len(gold_checks(*gold_tables))
 
 
@@ -252,7 +252,7 @@ def test_gold_quality_gate_detects_orphans_and_lost_flights(spark, gold_tables):
     broken = fact.withColumn("weather_key", F.when(F.col("flight_number") == 1, "XXX|1").otherwise(F.col("weather_key")))
     save_local_table(broken.localCheckpoint(), "gold.fact_flights")
 
-    failed = quality.failed_critical_checks(quality.evaluate_checks(spark, gold_checks(*gold_tables), "test"))
+    failed = common.quality.failed_critical_checks(common.quality.evaluate_checks(spark, gold_checks(*gold_tables), "test"))
 
     assert set(failed) == {"fact_flights_igual_a_silver", "huerfanos_weather_key"}
 
@@ -268,7 +268,7 @@ def test_gold_quality_gate_detects_wrong_flags_lost_state_and_empty_dimensions(s
     save_local_table(broken.localCheckpoint(), "gold.fact_flights")
     save_local_table(spark.table(local_view_name("gold.dim_airline")).limit(0), "gold.dim_airline")
 
-    failed = quality.failed_critical_checks(quality.evaluate_checks(spark, gold_checks(*gold_tables), "test"))
+    failed = common.quality.failed_critical_checks(common.quality.evaluate_checks(spark, gold_checks(*gold_tables), "test"))
 
     assert set(failed) == {
         "fact_flights_indicadores_de_demora",  # el vuelo 1 llegó 30 min tarde pero dice 0; el 3 ya no es cancelado
@@ -279,7 +279,7 @@ def test_gold_quality_gate_detects_wrong_flags_lost_state_and_empty_dimensions(s
 
 
 def test_run_checks_stops_on_a_failed_critical_check(spark, monkeypatch):
-    monkeypatch.setattr(quality, "save_results", lambda *args: None)  # sin Delta en local
+    monkeypatch.setattr(common.quality, "save_results", lambda *args: None)  # sin Delta en local
     checks = [
         {"name": "ok", "table": "t", "severity": "critical", "query": "SELECT 10 AS total, 0 AS failed"},
         {"name": "solo_aviso", "table": "t", "severity": "warning", "query": "SELECT 10 AS total, 3 AS failed"},
@@ -287,6 +287,6 @@ def test_run_checks_stops_on_a_failed_critical_check(spark, monkeypatch):
     ]
 
     with pytest.raises(RuntimeError, match="roto"):
-        quality.run_checks(spark, checks, "gold.dq_results", "test", "Gold")
+        common.quality.run_checks(spark, checks, "gold.dq_results", "test", "Gold")
 
-    quality.run_checks(spark, checks[:2], "gold.dq_results", "test", "Gold")  # un warning no frena
+    common.quality.run_checks(spark, checks[:2], "gold.dq_results", "test", "Gold")  # un warning no frena
