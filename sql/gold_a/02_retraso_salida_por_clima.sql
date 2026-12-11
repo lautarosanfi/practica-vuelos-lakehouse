@@ -1,7 +1,9 @@
 -- Pregunta 2: retraso promedio de salida según precipitación y viento,
 -- para los 10 aeropuertos de origen con más vuelos.
 -- Se excluyen los vuelos sin clima (weather_key = '__UNKNOWN__').
-USE CATALOG practica_vuelos_dev;
+-- El catálogo es un parámetro: en el editor SQL aparece un campo 'catalog' para completar
+-- (ej. practica_vuelos_dev). Así la misma consulta corre contra cualquier entorno.
+USE CATALOG IDENTIFIER(:catalog);
 
 WITH top_10_origenes AS (
     SELECT origin_airport_key

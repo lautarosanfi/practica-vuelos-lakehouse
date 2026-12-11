@@ -1,7 +1,9 @@
 -- Pregunta 1: tasa de vuelos con llegada demorada 15 minutos o más, por aerolínea y mes.
 -- is_arrival_delayed_15 es NULL en cancelados/desviados y AVG ignora los NULL,
 -- así que la tasa queda calculada solo sobre vuelos completados.
-USE CATALOG practica_vuelos_dev;
+-- El catálogo es un parámetro: en el editor SQL aparece un campo 'catalog' para completar
+-- (ej. practica_vuelos_dev). Así la misma consulta corre contra cualquier entorno.
+USE CATALOG IDENTIFIER(:catalog);
 
 SELECT
     a.airline_name,

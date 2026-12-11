@@ -1,7 +1,9 @@
 -- Pregunta 3: las 10 rutas (origen -> destino) con mayor retraso promedio de llegada,
 -- considerando solo rutas con al menos 1.000 vuelos.
 -- Se usa dim_airport para mostrar el nombre de la ciudad de cada aeropuerto.
-USE CATALOG practica_vuelos_dev;
+-- El catálogo es un parámetro: en el editor SQL aparece un campo 'catalog' para completar
+-- (ej. practica_vuelos_dev). Así la misma consulta corre contra cualquier entorno.
+USE CATALOG IDENTIFIER(:catalog);
 
 SELECT
     f.origin_airport_key                 AS origen,
