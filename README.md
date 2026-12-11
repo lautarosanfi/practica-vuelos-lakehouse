@@ -288,9 +288,12 @@ Decisiones y alternativas descartadas:
 7. (Opcional) Correr `notebooks/ml/01-ml_train_baseline` en un cluster con runtime de ML.
 
 **Si ya existían tablas de una versión anterior** (horas como `TIMESTAMP`, `flights_raw` sin
-particionar), hay que borrarlas antes de la primera corrida: `DROP SCHEMA <catálogo>.<capa> CASCADE`
-para `bronze` (excepto el volume `raw`: borrar solo sus tablas), `silver` y `gold`, y volver a crearlas
-con el setup.
+particionar, `dq_results` sin `table_name`), no hay que hacer nada a mano: antes de cada escritura
+el pipeline compara la tabla existente con lo que va a escribir (`src/vuelos/tables.py`) y, si la
+estructura cambió, la borra y la vuelve a crear, dejando un aviso `MIGRACIÓN` en la salida de la
+tarea. Las tablas que no cambiaron (ej. `bronze.weather_raw`, así no se vuelve a llamar a la API) se
+conservan. Después de una migración hay que correr el rango completo (todo 2015) para recuperar los
+meses que tenían las tablas recreadas.
 
 ## Modelo base (opcional)
 

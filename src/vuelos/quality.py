@@ -14,6 +14,8 @@ from collections import namedtuple
 
 from pyspark.sql import functions as F
 
+from vuelos.tables import drop_if_incompatible
+
 RESULTS_SCHEMA = (
     "batch_id STRING, check_name STRING, table_name STRING, severity STRING, "
     "total_rows LONG, failed_rows LONG, passed BOOLEAN"
@@ -45,11 +47,11 @@ def failed_critical_checks(results):
 def save_results(spark, results, results_table, batch_id):
     """Guarda los resultados reemplazando los del mismo lote: si se re-ejecuta, no se duplican."""
     results_df = spark.createDataFrame(results, RESULTS_SCHEMA).withColumn("checked_at", F.current_timestamp())
+    drop_if_incompatible(spark, results_table, results_df)  # ej. una tabla sin la columna table_name
     (
         results_df.write.format("delta")
         .mode("overwrite")
         .option("replaceWhere", f"batch_id = '{batch_id}'")
-        .option("mergeSchema", "true")  # permite sumar columnas (ej. table_name) sin borrar el historial
         .saveAsTable(results_table)
     )
     results_df.show(n=len(results), truncate=False)

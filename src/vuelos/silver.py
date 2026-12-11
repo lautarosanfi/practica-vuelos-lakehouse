@@ -24,6 +24,7 @@ from pyspark.sql.window import Window
 
 from vuelos.config import fail_if_requested
 from vuelos.quality import run_checks
+from vuelos.tables import drop_if_incompatible
 
 # Schema del JSON que devuelve Open-Meteo (solo los campos que usamos)
 WEATHER_JSON_SCHEMA = """
@@ -301,6 +302,7 @@ def run_flights(spark, params):
     )
     flights = apply_airport_code_map(transform_flights(bronze_flights), code_map)
     flights_in_range = flights.filter(F.col("flight_date").between(start_date, end_date))
+    drop_if_incompatible(spark, f"{catalog}.silver.flights", flights_in_range)
 
     (
         flights_in_range.write.format("delta")
@@ -396,6 +398,7 @@ def run_weather(spark, params):
     )
     weather = transform_weather(bronze_weather)
     weather_in_range = weather.filter(F.col("observed_date").between(start_date, end_date))
+    drop_if_incompatible(spark, f"{catalog}.silver.weather_hourly", weather_in_range)
 
     (
         weather_in_range.write.format("delta")

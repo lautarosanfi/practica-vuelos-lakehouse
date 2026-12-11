@@ -21,6 +21,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
 from vuelos.quality import run_checks
+from vuelos.tables import drop_if_incompatible
 
 UNKNOWN_KEY = "__UNKNOWN__"
 DELAY_THRESHOLD_MIN = 15  # definición del problema: "demorado" = 15 minutos o más
@@ -94,11 +95,13 @@ def write_full_table(dataframe, table_name):
     Se usa mergeSchema y NO overwriteSchema: así se pueden sumar columnas y no se pierden
     los comentarios ni las claves de Unity Catalog cargados por gold_docs.
     """
+    drop_if_incompatible(dataframe.sparkSession, table_name, dataframe)
     dataframe.write.format("delta").mode("overwrite").option("mergeSchema", "true").saveAsTable(table_name)
 
 
 def write_date_range(dataframe, table_name, date_column, start_date, end_date):
     """Escribe reemplazando solo el rango de fechas procesado (re-ejecutar no duplica)."""
+    drop_if_incompatible(dataframe.sparkSession, table_name, dataframe)
     (
         dataframe.write.format("delta")
         .mode("overwrite")
@@ -519,6 +522,7 @@ def run_ml_training(spark, params):
     flights_in_range = silver_flights.filter(F.col("flight_date").between(start_date, end_date))
     counts = count_ml_exclusions(flights_in_range, silver_weather.select("airport_code"))
     row_accounting = build_row_accounting(spark, counts, final_rows, params["batch_id"], start_date, end_date)
+    drop_if_incompatible(spark, f"{catalog}.gold.ml_row_accounting", row_accounting)
     (
         row_accounting.write.format("delta")
         .mode("overwrite")

@@ -21,6 +21,8 @@ from pyspark.sql import Column
 from pyspark.sql import functions as F
 from pyspark.sql.types import StringType, StructField, StructType
 
+from vuelos.tables import drop_if_incompatible
+
 CORRUPT_RECORD_COLUMN = "_corrupt_record"
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}  # "demasiadas llamadas" y errores temporales del servidor
 MAX_WAIT_SECONDS = 300  # nunca se espera más de 5 minutos entre intentos
@@ -90,16 +92,20 @@ def save_rejected_records(spark, params, source, rejected_records):
     Reemplaza todo lo de esa fuente: cada carga vuelve a leer el archivo completo, así que
     re-ejecutar (aunque sea con otro batch_id) no duplica los rechazos.
     """
-    (
+    table_name = f"{params['catalog']}.bronze.rejected_records"
+    rejected_records = (
         rejected_records.withColumn("source", F.lit(source))
         .withColumn("reason", F.lit("fila mal formada: cantidad de columnas distinta al encabezado"))
         .withColumn("_batch_id", F.lit(params["batch_id"]))
         .withColumn("_ingested_at", F.current_timestamp())
-        .write.format("delta")
+    )
+    drop_if_incompatible(spark, table_name, rejected_records)
+    (
+        rejected_records.write.format("delta")
         .mode("overwrite")
         .option("replaceWhere", f"source = '{source}'")
         .option("mergeSchema", "true")
-        .saveAsTable(f"{params['catalog']}.bronze.rejected_records")
+        .saveAsTable(table_name)
     )
 
 
@@ -196,7 +202,10 @@ def run_reference(spark, params):
             valid_rows, rejected_rows = read_csv_as_text(spark, path)
 
             valid_rows = add_audit_columns(valid_rows, F.col("_source_file"), params["batch_id"])
-            valid_rows.write.mode("overwrite").saveAsTable(f"{params['catalog']}.bronze.{table_name}_raw")
+            # Tabla chica que se reescribe entera: overwriteSchema acepta cambios de estructura
+            valid_rows.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(
+                f"{params['catalog']}.bronze.{table_name}_raw"
+            )
             save_rejected_records(spark, params, f"{table_name}.csv", rejected_rows)
 
             row_count = spark.table(f"{params['catalog']}.bronze.{table_name}_raw").count()
@@ -226,6 +235,8 @@ def run_flights(spark, params):
         )
         flights_in_range = flights.filter(F.col("_year_month").between(first_month, last_month))
         flights_in_range = add_audit_columns(flights_in_range, F.col("_source_file"), params["batch_id"])
+        # Una tabla de una versión anterior (sin particionar) no se puede escribir por partes: se recrea
+        drop_if_incompatible(spark, table_name, flights_in_range, partition_columns=["_year_month"])
 
         (
             flights_in_range.write.format("delta")
@@ -321,9 +332,10 @@ def save_weather_chunk(spark, params, weather_rows, table_name):
     weather = spark.createDataFrame(
         weather_rows, "airport_code STRING, start_date STRING, end_date STRING, payload_json STRING"
     )
+    weather = add_audit_columns(weather, params["weather_api_url"], params["batch_id"])
+    drop_if_incompatible(spark, table_name, weather)
     (
-        add_audit_columns(weather, params["weather_api_url"], params["batch_id"])
-        .write.format("delta")
+        weather.write.format("delta")
         .mode("overwrite")
         .option(
             "replaceWhere",
@@ -430,6 +442,7 @@ def run_holidays(spark, params):
 
     holidays = spark.createDataFrame(holiday_rows, "year STRING, payload_json STRING")
     holidays = add_audit_columns(holidays, params["holidays_api_url"], params["batch_id"])
+    drop_if_incompatible(spark, f"{params['catalog']}.bronze.holidays_raw", holidays)
     (
         holidays.write.format("delta")
         .mode("overwrite")
