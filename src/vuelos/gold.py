@@ -10,6 +10,9 @@ Gold B - Tabla para machine learning:
     ml_flight_delay_training: un vuelo completado con clima por fila, variable objetivo
     (llegada con 15+ minutos de retraso), predictoras conocidas ANTES de la salida y
     partición temporal (train / validation / test).
+
+Las horas son TIMESTAMP_NTZ (hora local "de pared", sin zona horaria) desde Silver, así
+que ninguna tarea necesita cambiar la zona horaria de la sesión de Spark.
 """
 
 import datetime
@@ -31,13 +34,16 @@ LEAKY_COLUMNS = [
     "late_aircraft_delay_min", "weather_delay_min",
 ]
 
+# Columnas históricas de la tabla de ML (tasa de demora y cantidad de vuelos previos)
+HISTORY_PREFIXES = ["airline", "origin", "route"]
+
 
 # ---------------------------------------------------------------------------
 # Funciones auxiliares
 # ---------------------------------------------------------------------------
 
 def weather_key(airport_column, hour_column):
-    """Clave de clima: código de aeropuerto + hora, ej. 'ATL|20150101070000'.
+    """Clave de clima: código de aeropuerto + hora local, ej. 'ATL|20150101070000'.
 
     Se usa la misma función en dim_weather y en fact_flights para que las claves coincidan.
     """
@@ -45,19 +51,21 @@ def weather_key(airport_column, hour_column):
 
 
 def precipitation_category(precipitation_column):
-    """Agrupa la precipitación (mm en la hora) en categorías fáciles de analizar."""
+    """Agrupa la precipitación (mm en la hora) según la escala de la American Meteorological
+    Society: ligera < 2,5 mm/h, moderada hasta 7,6 mm/h, fuerte desde 7,6 mm/h."""
     precipitation = F.col(precipitation_column)
     return (
         F.when(precipitation.isNull(), "unknown")
         .when(precipitation == 0, "none")
         .when(precipitation < 2.5, "light")
-        .when(precipitation < 7.5, "moderate")
+        .when(precipitation < 7.6, "moderate")
         .otherwise("heavy")
     )
 
 
 def snowfall_category(snowfall_column):
-    """Agrupa la nieve caída en la hora (cm) en categorías fáciles de analizar."""
+    """Agrupa la nieve caída en la hora (cm): ligera < 1,3 cm (media pulgada), moderada
+    < 2,5 cm (una pulgada), fuerte desde 2,5 cm."""
     snowfall = F.col(snowfall_column)
     return (
         F.when(snowfall.isNull(), "unknown")
@@ -69,7 +77,8 @@ def snowfall_category(snowfall_column):
 
 
 def wind_category(wind_column):
-    """Agrupa la velocidad del viento (km/h) en categorías fáciles de analizar."""
+    """Agrupa la velocidad del viento (km/h): light < 20 (hasta brisa moderada de Beaufort),
+    moderate < 40 (brisa fresca a fuerte), strong desde 40 (viento fuerte a temporal)."""
     wind = F.col(wind_column)
     return (
         F.when(wind.isNull(), "unknown")
@@ -83,7 +92,7 @@ def write_full_table(dataframe, table_name):
     """Reescribe la tabla completa (para tablas chicas o que ya acumulan todos los rangos).
 
     Se usa mergeSchema y NO overwriteSchema: así se pueden sumar columnas y no se pierden
-    los comentarios de Unity Catalog (diccionario de datos) cargados con 04-gold_docs.
+    los comentarios ni las claves de Unity Catalog cargados por gold_docs.
     """
     dataframe.write.format("delta").mode("overwrite").option("mergeSchema", "true").saveAsTable(table_name)
 
@@ -139,7 +148,7 @@ def build_dim_date(spark, silver_holidays, start_date, end_date):
 
     # Si en un mismo día hay dos feriados, se juntan los nombres para no duplicar el día
     holidays_by_day = silver_holidays.groupBy(F.col("holiday_date").alias("flight_date")).agg(
-        F.concat_ws(" / ", F.collect_list("holiday_name")).alias("holiday_name")
+        F.concat_ws(" / ", F.sort_array(F.collect_list("holiday_name"))).alias("holiday_name")
     )
 
     return (
@@ -149,11 +158,13 @@ def build_dim_date(spark, silver_holidays, start_date, end_date):
 
 
 def build_dim_weather(silver_weather):
-    """Una fila por aeropuerto y hora con el clima y su categoría + miembro '__UNKNOWN__'."""
+    """Una fila por aeropuerto y hora local con el clima y su categoría + miembro '__UNKNOWN__'."""
     hourly_weather = silver_weather.select(
         weather_key("airport_code", "observed_at_local").alias("weather_key"),
         "airport_code",
         "observed_at_local",
+        "observed_at_utc",
+        "timezone",
         "temperature_c",
         "precipitation_mm",
         "snowfall_cm",
@@ -174,7 +185,6 @@ def build_dim_weather(silver_weather):
 def run_dimensions(spark, params):
     """Construye y guarda dim_airline, dim_airport, dim_date y dim_weather."""
     catalog = params["catalog"]
-    spark.conf.set("spark.sql.session.timeZone", "UTC")  # horas locales "de pared", sin conversión
 
     # Aerolíneas y aeropuertos son chicas: se reescriben completas
     dim_airline = spark.table(f"{catalog}.silver.airlines")
@@ -232,9 +242,10 @@ def build_fact_flights(silver_flights, dim_airport, dim_weather):
         F.coalesce("known_origin", F.lit(UNKNOWN_KEY)).alias("origin_airport_key"),
         F.coalesce("known_destination", F.lit(UNKNOWN_KEY)).alias("destination_airport_key"),
         F.coalesce("known_weather_key", F.lit(UNKNOWN_KEY)).alias("weather_key"),
-        # Atributos del vuelo
+        # Atributos del vuelo (dimensiones degeneradas)
         "flight_date",
         "flight_number",
+        "tail_number",
         "scheduled_departure_local",
         # Medidas
         "distance_miles",
@@ -242,6 +253,7 @@ def build_fact_flights(silver_flights, dim_airport, dim_weather):
         "departure_delay_min",
         "arrival_delay_min",
         "taxi_out_min",
+        "taxi_in_min",
         "air_time_min",
         # Causas del retraso (minutos atribuidos a cada causa; solo en vuelos demorados 15+ min)
         "air_system_delay_min",
@@ -267,7 +279,6 @@ def run_fact_flights(spark, params):
     catalog = params["catalog"]
     start_date = params["start_date"]
     end_date = params["end_date"]
-    spark.conf.set("spark.sql.session.timeZone", "UTC")
 
     silver_flights = spark.table(f"{catalog}.silver.flights").filter(
         F.col("flight_date").between(start_date, end_date)
@@ -370,7 +381,7 @@ def build_ml_training(silver_flights, silver_weather, silver_holidays, params):
         .withColumn("is_holiday", F.lit(True))
     )
     flights_with_weather = (
-        flights_with_weather.join(holiday_dates, "flight_date", "left")
+        flights_with_weather.join(F.broadcast(holiday_dates), "flight_date", "left")
         .withColumn("is_holiday", F.coalesce("is_holiday", F.lit(False)))
     )
 
@@ -401,47 +412,63 @@ def build_ml_training(silver_flights, silver_weather, silver_holidays, params):
         "wind_gusts_kmh",
         "cloud_cover_pct",
         # Comportamiento histórico previo
-        "airline_delay_rate_hist",
-        "airline_flights_hist",
-        "origin_delay_rate_hist",
-        "origin_flights_hist",
-        "route_delay_rate_hist",
-        "route_flights_hist",
+        *[f"{prefix}_{metric}_hist" for prefix in HISTORY_PREFIXES for metric in ("delay_rate", "flights")],
     )
 
 
-def build_row_accounting(spark, flights_in_range, final_rows, batch_id, start_date, end_date):
-    """Registro de cuántas filas entran a la tabla de ML, cuántas se excluyen y por qué."""
-    counts = flights_in_range.agg(
+def count_ml_exclusions(flights_in_range, weather_airports):
+    """Cuenta, en cascada, por qué motivo cada vuelo del rango queda fuera de la tabla de ML.
+
+    weather_airports: DataFrame con una columna airport_code (aeropuertos con clima).
+    Devuelve un Row con: total, cancelled, diverted, without_arrival_delay, numeric_origin,
+    origin_without_weather y with_weather_airport (completados con origen que tiene clima).
+    """
+    has_weather_airport = weather_airports.select(
+        F.col("airport_code").alias("origin_airport"), F.lit(True).alias("_has_weather_airport")
+    ).distinct()
+    flights = flights_in_range.join(F.broadcast(has_weather_airport), "origin_airport", "left")
+
+    cancelled = F.col("is_cancelled")
+    diverted = ~cancelled & F.col("is_diverted")
+    without_arrival_delay = ~F.col("is_cancelled") & ~F.col("is_diverted") & F.col("arrival_delay_min").isNull()
+    completed = ~F.col("is_cancelled") & ~F.col("is_diverted") & F.col("arrival_delay_min").isNotNull()
+    numeric_origin = completed & ~F.col("origin_is_iata")
+    with_iata_origin = completed & F.col("origin_is_iata")
+    with_weather_airport = with_iata_origin & F.coalesce("_has_weather_airport", F.lit(False))
+
+    def count_if(condition):
+        return F.sum(condition.cast("int"))
+
+    return flights.agg(
         F.count("*").alias("total"),
-        F.sum(F.col("is_cancelled").cast("int")).alias("cancelled"),
-        F.sum((~F.col("is_cancelled") & F.col("is_diverted")).cast("int")).alias("diverted"),
-        F.sum(
-            (~F.col("is_cancelled") & ~F.col("is_diverted") & F.col("arrival_delay_min").isNull()).cast("int")
-        ).alias("without_arrival_delay"),
-        F.sum(
-            (~F.col("is_cancelled") & ~F.col("is_diverted") & F.col("arrival_delay_min").isNotNull()
-             & ~F.col("origin_is_iata")).cast("int")
-        ).alias("numeric_origin"),
+        count_if(cancelled).alias("cancelled"),
+        count_if(diverted).alias("diverted"),
+        count_if(without_arrival_delay).alias("without_arrival_delay"),
+        count_if(numeric_origin).alias("numeric_origin"),
+        count_if(with_iata_origin & ~with_weather_airport).alias("origin_without_weather"),
+        count_if(with_weather_airport).alias("with_weather_airport"),
     ).first()
 
-    total = counts["total"]
-    cancelled = counts["cancelled"] or 0
-    diverted = counts["diverted"] or 0
-    without_arrival_delay = counts["without_arrival_delay"] or 0
-    numeric_origin = counts["numeric_origin"] or 0
-    completed_with_iata_origin = total - cancelled - diverted - without_arrival_delay - numeric_origin
 
+def build_row_accounting(spark, counts, final_rows, batch_id, start_date, end_date):
+    """Registro de cuántas filas entran a la tabla de ML, cuántas se excluyen y por qué.
+
+    `counts` es el resultado de count_ml_exclusions. Los pasos 2 a 7 suman exactamente
+    total - final_rows (el Quality Gate de Gold verifica que la cuenta cierre).
+    """
+    with_weather_airport = counts["with_weather_airport"] or 0
     steps = [
-        (1, "vuelos en Silver para el rango", total, "entran"),
-        (2, "excluidos: cancelados", cancelled, "no llegaron, no hay objetivo"),
-        (3, "excluidos: desviados", diverted, "no llegaron al destino programado"),
-        (4, "excluidos: sin retraso de llegada", without_arrival_delay, "objetivo no definido"),
-        (5, "excluidos: origen con código numérico", numeric_origin,
-         "código que no es IATA (octubre 2015): no se puede unir con el clima"),
-        (6, "excluidos: origen sin clima", completed_with_iata_origin - final_rows,
+        (1, "vuelos en Silver para el rango", counts["total"] or 0, "entran"),
+        (2, "excluidos: cancelados", counts["cancelled"] or 0, "no llegaron, no hay objetivo"),
+        (3, "excluidos: desviados", counts["diverted"] or 0, "no llegaron al destino programado"),
+        (4, "excluidos: sin retraso de llegada", counts["without_arrival_delay"] or 0, "objetivo no definido"),
+        (5, "excluidos: origen con código numérico", counts["numeric_origin"] or 0,
+         "código que no es IATA y no se pudo traducir: no se puede unir con el clima"),
+        (6, "excluidos: origen sin clima", counts["origin_without_weather"] or 0,
          "origen fuera de los 50 aeropuertos con clima"),
-        (7, "filas en ml_flight_delay_training", final_rows, "resultado"),
+        (7, "excluidos: sin la hora de clima", with_weather_airport - final_rows,
+         "el aeropuerto tiene clima pero no esa hora (ej. la hora que se salta al adelantar el reloj)"),
+        (8, "filas en ml_flight_delay_training", final_rows, "resultado"),
     ]
     rows = [(batch_id, start_date, end_date, *step) for step in steps]
     return spark.createDataFrame(
@@ -470,7 +497,6 @@ def run_ml_training(spark, params):
     catalog = params["catalog"]
     start_date = params["start_date"]
     end_date = params["end_date"]
-    spark.conf.set("spark.sql.session.timeZone", "UTC")
 
     # Leemos también los días previos al rango para poder calcular los históricos del primer día
     history_start = (
@@ -491,13 +517,13 @@ def run_ml_training(spark, params):
     # Registro de filas: se reemplaza el del mismo rango si se re-ejecuta
     final_rows = spark.table(ml_table).filter(F.col("flight_date").between(start_date, end_date)).count()
     flights_in_range = silver_flights.filter(F.col("flight_date").between(start_date, end_date))
-    row_accounting = build_row_accounting(
-        spark, flights_in_range, final_rows, params["batch_id"], start_date, end_date
-    )
+    counts = count_ml_exclusions(flights_in_range, silver_weather.select("airport_code"))
+    row_accounting = build_row_accounting(spark, counts, final_rows, params["batch_id"], start_date, end_date)
     (
         row_accounting.write.format("delta")
         .mode("overwrite")
         .option("replaceWhere", f"start_date = '{start_date}' AND end_date = '{end_date}'")
+        .option("mergeSchema", "true")
         .saveAsTable(f"{catalog}.gold.ml_row_accounting")
     )
     row_accounting.show(truncate=False)
@@ -530,30 +556,61 @@ def orphan_check(catalog, fact_column, dimension_table, dimension_column, date_f
     }
 
 
-def build_gold_quality_checks(catalog, start_date, end_date):
+def primary_key_check(catalog, table, key_column):
+    """La clave de una dimensión debe ser única y no nula: una clave repetida multiplicaría
+    las filas del hecho al hacer el join."""
+    return {
+        "name": f"pk_{table}",
+        "severity": "critical",
+        "query": f"""
+            SELECT COUNT(*) AS total,
+                   COUNT(*) - COUNT(DISTINCT {key_column}) + SUM(IF({key_column} IS NULL, 1, 0)) AS failed
+            FROM {catalog}.gold.{table}
+        """,
+    }
+
+
+def build_gold_quality_checks(catalog, start_date, end_date, train_end, validation_end):
     """Controles de Gold para el rango de fechas procesado."""
     in_range = f"flight_date BETWEEN '{start_date}' AND '{end_date}'"
     leaky_columns_sql = ", ".join(f"'{column}'" for column in LEAKY_COLUMNS)
+    rate_out_of_range = " OR ".join(
+        f"{prefix}_delay_rate_hist NOT BETWEEN 0 AND 1" for prefix in HISTORY_PREFIXES
+    )
 
     return [
-        # fact_flights debe tener exactamente un registro por cada vuelo de Silver
+        # --- Modelo estrella ---------------------------------------------------
+        # fact_flights debe tener exactamente los mismos vuelos que Silver (ni de más ni de menos)
         {
             "name": "fact_flights_igual_a_silver",
             "severity": "critical",
             "query": f"""
-                SELECT
-                    (SELECT COUNT(*) FROM {catalog}.silver.flights WHERE {in_range}) AS total,
-                    ABS((SELECT COUNT(*) FROM {catalog}.silver.flights WHERE {in_range})
-                        - (SELECT COUNT(*) FROM {catalog}.gold.fact_flights WHERE {in_range})) AS failed
+                SELECT COUNT(*) AS total,
+                       SUM(IF(s.flight_id IS NULL OR f.flight_id IS NULL, 1, 0)) AS failed
+                FROM (SELECT flight_id FROM {catalog}.silver.flights WHERE {in_range}) s
+                FULL OUTER JOIN (SELECT flight_id FROM {catalog}.gold.fact_flights WHERE {in_range}) f
+                    ON s.flight_id = f.flight_id
             """,
         },
+        {
+            "name": "fact_flights_sin_duplicados",
+            "severity": "critical",
+            "query": f"""
+                SELECT COUNT(*) AS total, COUNT(*) - COUNT(DISTINCT flight_id) AS failed
+                FROM {catalog}.gold.fact_flights WHERE {in_range}
+            """,
+        },
+        primary_key_check(catalog, "dim_date", "date_key"),
+        primary_key_check(catalog, "dim_airline", "airline_code"),
+        primary_key_check(catalog, "dim_airport", "airport_code"),
+        primary_key_check(catalog, "dim_weather", "weather_key"),
         # Integridad referencial: todo vuelo se une con cada una de sus dimensiones
         orphan_check(catalog, "date_key", "dim_date", "date_key", in_range),
         orphan_check(catalog, "airline_code", "dim_airline", "airline_code", in_range),
         orphan_check(catalog, "origin_airport_key", "dim_airport", "airport_code", in_range),
         orphan_check(catalog, "destination_airport_key", "dim_airport", "airport_code", in_range),
         orphan_check(catalog, "weather_key", "dim_weather", "weather_key", in_range),
-        # La tabla de ML no puede tener vuelos repetidos
+        # --- Tabla de ML -------------------------------------------------------
         {
             "name": "ml_sin_duplicados",
             "severity": "critical",
@@ -572,12 +629,53 @@ def build_gold_quality_checks(catalog, start_date, end_date):
                 WHERE table_schema = 'gold' AND table_name = 'ml_flight_delay_training'
             """,
         },
+        # Cada fila es un vuelo completado de Silver y su objetivo coincide con el retraso real
         {
-            "name": "ml_objetivo_no_nulo",
+            "name": "ml_objetivo_coincide_con_silver",
             "severity": "critical",
             "query": f"""
-                SELECT COUNT(*) AS total, SUM(IF(target_arrival_delayed_15 IS NULL, 1, 0)) AS failed
+                SELECT COUNT(*) AS total,
+                       SUM(IF(s.flight_id IS NULL
+                              OR s.is_cancelled OR s.is_diverted
+                              OR NOT (m.target_arrival_delayed_15
+                                      <=> CAST(s.arrival_delay_min >= {DELAY_THRESHOLD_MIN} AS INT)), 1, 0)) AS failed
+                FROM {catalog}.gold.ml_flight_delay_training m
+                LEFT JOIN {catalog}.silver.flights s
+                    ON m.flight_id = s.flight_id AND s.{in_range}
+                WHERE m.{in_range}
+            """,
+        },
+        # La partición tiene que salir de la fecha (criterio temporal, no aleatorio)
+        {
+            "name": "ml_particion_segun_fecha",
+            "severity": "critical",
+            "query": f"""
+                SELECT COUNT(*) AS total,
+                       SUM(IF(split <=> CASE WHEN flight_date <= DATE'{train_end}' THEN 'train'
+                                             WHEN flight_date <= DATE'{validation_end}' THEN 'validation'
+                                             ELSE 'test' END, 0, 1)) AS failed
                 FROM {catalog}.gold.ml_flight_delay_training WHERE {in_range}
+            """,
+        },
+        {
+            "name": "ml_tasas_historicas_entre_0_y_1",
+            "severity": "critical",
+            "query": f"""
+                SELECT COUNT(*) AS total, SUM(IF({rate_out_of_range}, 1, 0)) AS failed
+                FROM {catalog}.gold.ml_flight_delay_training WHERE {in_range}
+            """,
+        },
+        # El registro de filas tiene que cerrar: el último paso es igual a las filas de la tabla
+        {
+            "name": "ml_registro_de_filas_cierra",
+            "severity": "critical",
+            "query": f"""
+                SELECT (SELECT COUNT(*) FROM {catalog}.gold.ml_flight_delay_training WHERE {in_range}) AS total,
+                       IF((SELECT MAX(row_count) FILTER (WHERE step_order = 8)
+                           FROM {catalog}.gold.ml_row_accounting
+                           WHERE start_date = '{start_date}' AND end_date = '{end_date}')
+                          <=> (SELECT COUNT(*) FROM {catalog}.gold.ml_flight_delay_training WHERE {in_range}),
+                          0, 1) AS failed
             """,
         },
         # Informativo: cuántos vuelos quedaron sin clima (origen fuera de los 50 aeropuertos)
@@ -595,5 +693,7 @@ def build_gold_quality_checks(catalog, start_date, end_date):
 def run_gold_quality_gate(spark, params):
     """Corre los controles de Gold, guarda el resultado en gold.dq_results y frena si falla un crítico."""
     catalog = params["catalog"]
-    checks = build_gold_quality_checks(catalog, params["start_date"], params["end_date"])
+    checks = build_gold_quality_checks(
+        catalog, params["start_date"], params["end_date"], params["ml_train_end"], params["ml_validation_end"]
+    )
     run_checks(spark, checks, f"{catalog}.gold.dq_results", params["batch_id"], "Gold")
